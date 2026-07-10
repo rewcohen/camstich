@@ -13,6 +13,7 @@ import json
 import mmap
 import struct
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -477,11 +478,49 @@ def write_vcam_json(width, height, fps):
         die(f"cannot write {VCAM_JSON} — run 'vcamctl install' once (it creates the folder)")
 
 
+_abandoned_captures = []  # keep refs: releasing a cap with a blocked read can crash
+
+
+class CaptureThread:
+    """Reads frames on a worker thread. cap.read() blocks *forever* when the USB
+    camera is unplugged mid-stream (MSMF), so the main loop must never call it
+    directly — it watches this thread's freshness instead."""
+
+    STALL_S = 3.0
+
+    def __init__(self, cap):
+        self._cap = cap
+        self.frame = None
+        self.stamp = time.monotonic()  # start the stall clock at launch
+        self.dead = False
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self.dead:
+            ok, f = self._cap.read()
+            if not ok:
+                self.dead = True
+                break
+            self.frame = f
+            self.stamp = time.monotonic()
+
+    def stalled(self):
+        return self.dead or (time.monotonic() - self.stamp) > self.STALL_S
+
+    def abandon(self):
+        # don't release: the reader may be blocked inside cap.read(); freeing the
+        # capture under it can crash. The daemon thread + handle leak until exit.
+        self.dead = True
+        _abandoned_captures.append(self)
+
+
 def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
     """Returns 'quit' (user stop) or 'lost' (camera vanished, tray mode retries)."""
     vcam = NativeVCam(out_w, out_h)
     fps = cfg["output_fps"]
     print(f"Streaming {out_w}x{out_h}@{fps} to 'CamStich Camera'. Ctrl+C to stop.", flush=True)
+    source = CaptureThread(cap)
     waiting_told = False
     frames, t0 = 0, time.time()
     next_t = time.monotonic()
@@ -490,12 +529,16 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
             if tray is not None and tray.quit_requested:
                 print("Quit from tray.")
                 break
-            ok, frame = cap.read()
-            if not ok:
+            if source.stalled():
                 if tray is None:
                     die("camera stopped delivering frames")
                 print("Camera lost, will retry.", flush=True)
+                source.abandon()
                 return "lost"
+            frame = source.frame
+            if frame is None:  # first frame not in yet
+                time.sleep(0.05)
+                continue
             if not vcam.try_open():
                 if not waiting_told:
                     print("Waiting for a consumer to open 'CamStich Camera' "
@@ -527,7 +570,11 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
         print("\nStopped.")
     finally:
         vcam.close()
-        cap.release()
+        if not source.dead:  # never release a capture whose reader may be blocked
+            source.dead = True
+            source._thread.join(1)
+            if not source._thread.is_alive():
+                cap.release()
     return "quit"
 
 
