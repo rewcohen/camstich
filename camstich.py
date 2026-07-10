@@ -88,16 +88,16 @@ def open_capture(cfg, fatal=True):
         indices = [cfg["camera_index"]]
     else:
         indices = list(range(10))
-    # MSMF negotiates MJPEG properly (30 fps); DSHOW falls back to YUY2 (~1 fps)
-    for backend in (cv2.CAP_MSMF, cv2.CAP_DSHOW):
-        for i in indices:
-            cap = _try_open(i, backend, cfg)
-            if cap is not None:
-                if cfg["camera_index"] is None:
-                    cfg["camera_index"] = i
-                    save_config(cfg)
-                    print(f"Detected stereo camera at index {i} (saved to config)")
-                return cap
+    # MSMF only: it negotiates MJPEG properly (30 fps). DSHOW silently falls back
+    # to YUY2 at ~1.4 fps on this camera — never use it.
+    for i in indices:
+        cap = _try_open(i, cv2.CAP_MSMF, cfg)
+        if cap is not None:
+            if cfg["camera_index"] is None:
+                cfg["camera_index"] = i
+                save_config(cfg)
+                print(f"Detected stereo camera at index {i} (saved to config)")
+            return cap
     if fatal:
         die(f"no camera delivering {cfg['capture_width']}x{cfg['capture_height']} found. "
             "Is the 3D USB Camera plugged in and not in use by another program?")
