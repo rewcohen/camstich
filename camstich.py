@@ -254,6 +254,9 @@ def cmd_calibrate(cfg):
     right_mask = cv2.warpPerspective(ones, T @ H, (canvas_w, canvas_h))
     coverage = right_mask.copy()
     coverage[ty:ty + h, tx:tx + w] = 1
+    # erode so the crop stays clear of the warp's interpolation fringe (dark
+    # jagged pixels right at the warped image boundary)
+    coverage = cv2.erode(coverage, np.ones((5, 5), np.uint8), iterations=2)
     crop = largest_covered_rect(coverage)
 
     calib = {
