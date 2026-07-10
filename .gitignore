@@ -16,3 +16,4 @@ vcam/*/x64/
 vcam/*/ARM64/
 *.ipdb
 *.iobj
+tray.log

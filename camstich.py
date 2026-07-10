@@ -306,6 +306,30 @@ class TrayIcon:
         from ctypes import wintypes as wt
         u32, s32, k32 = ctypes.windll.user32, ctypes.windll.shell32, ctypes.windll.kernel32
 
+        # 64-bit handles get truncated by ctypes' default int return type —
+        # prototypes are mandatory, not optional
+        u32.CreateWindowExW.restype = wt.HWND
+        u32.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD,
+                                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                        wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+        u32.LoadImageW.restype = wt.HANDLE
+        u32.LoadImageW.argtypes = [wt.HINSTANCE, wt.LPCWSTR, wt.UINT,
+                                   ctypes.c_int, ctypes.c_int, wt.UINT]
+        u32.LoadIconW.restype = wt.HICON
+        u32.LoadIconW.argtypes = [wt.HINSTANCE, wt.LPCWSTR]
+        u32.DefWindowProcW.restype = ctypes.c_longlong
+        u32.DefWindowProcW.argtypes = [wt.HWND, ctypes.c_uint, wt.WPARAM, wt.LPARAM]
+        u32.PostMessageW.argtypes = [wt.HWND, ctypes.c_uint, wt.WPARAM, wt.LPARAM]
+        u32.TrackPopupMenu.restype = ctypes.c_int
+        u32.TrackPopupMenu.argtypes = [wt.HMENU, wt.UINT, ctypes.c_int, ctypes.c_int,
+                                       ctypes.c_int, wt.HWND, wt.LPVOID]
+        u32.CreatePopupMenu.restype = wt.HMENU
+        u32.SetForegroundWindow.argtypes = [wt.HWND]
+        u32.DestroyMenu.argtypes = [wt.HMENU]
+        u32.AppendMenuW.argtypes = [wt.HMENU, wt.UINT, ctypes.c_size_t, wt.LPCWSTR]
+        k32.GetModuleHandleW.restype = wt.HMODULE
+        k32.GetModuleHandleW.argtypes = [wt.LPCWSTR]
+
         WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_longlong, wt.HWND, ctypes.c_uint,
                                      wt.WPARAM, wt.LPARAM)
 
@@ -369,7 +393,13 @@ class TrayIcon:
         self._nid.uCallbackMessage = self.WM_TRAY
         self._nid.hIcon = hicon
         self._nid.szTip = self._tooltip
-        s32.Shell_NotifyIconW(0, ctypes.byref(self._nid))  # NIM_ADD
+        ok = s32.Shell_NotifyIconW(0, ctypes.byref(self._nid))  # NIM_ADD
+        try:  # pythonw has no console — leave a breadcrumb for debugging
+            (BASE / "tray.log").write_text(
+                f"NIM_ADD ok={ok} hwnd={self._hwnd} hicon={hicon} "
+                f"gle={k32.GetLastError()}\n")
+        except OSError:
+            pass
         self._ready.set()
 
         msg = wt.MSG()
