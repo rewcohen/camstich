@@ -85,16 +85,18 @@ def _try_open(index, backend, cfg):
 
 def open_capture(cfg, fatal=True):
     """Open the stereo camera. Auto-detects by probing for the side-by-side mode."""
-    if cfg["camera_index"] is not None:
-        indices = [cfg["camera_index"]]
-    else:
-        indices = list(range(10))
+    # try the remembered index first, but always fall back to a full scan —
+    # replugging the camera can move it to a different index
+    indices = list(range(10))
+    if cfg["camera_index"] is not None and cfg["camera_index"] in indices:
+        indices.remove(cfg["camera_index"])
+        indices.insert(0, cfg["camera_index"])
     # MSMF only: it negotiates MJPEG properly (30 fps). DSHOW silently falls back
     # to YUY2 at ~1.4 fps on this camera — never use it.
     for i in indices:
         cap = _try_open(i, cv2.CAP_MSMF, cfg)
         if cap is not None:
-            if cfg["camera_index"] is None:
+            if cfg["camera_index"] != i:
                 cfg["camera_index"] = i
                 save_config(cfg)
                 print(f"Detected stereo camera at index {i} (saved to config)")
