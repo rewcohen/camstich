@@ -1,0 +1,9 @@
+{
+  "camera_index": 1,
+  "capture_width": 3840,
+  "capture_height": 1080,
+  "capture_fps": 30,
+  "blend_width_px": 120,
+  "output_width": 1920,
+  "output_fps": 15
+}

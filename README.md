@@ -1,0 +1,92 @@
+# CamStich
+
+Stereo USB camera → stitched panorama → **native Windows virtual camera**.
+
+A laser cutter's lid-mounted camera sits too close to the bed for one lens to see
+all of it. CamStich takes the two views from a dual-lens USB stereo camera
+("3D USB Camera", side-by-side 3840×1080), stitches them into one seamless wide
+image, and publishes it as **"CamStich Camera"** — a real Windows Media Foundation
+camera device that every app can use, including **LightBurn 2.x** (which only lists
+real cameras and cannot see OBS-style DirectShow virtual cameras).
+
+See [vision.md](vision.md) for the full design and build history.
+
+## Install
+
+1. Install [Python 3.10+](https://python.org) (check *Add to PATH*).
+2. Double-click **`install.bat`**. One UAC prompt installs the virtual camera
+   (persists across reboots; no background service).
+   - The driver DLL is self-built and unsigned — SmartScreen/Defender may warn. Expected.
+   - `powershell -File install.ps1 -Startup` instead, to also start CamStich at login.
+3. Calibrate once (put something textured on the bed — a grid cutting mat works):
+   ```
+   python camstich.py calibrate
+   ```
+   Check `calib_preview.jpg`; the green box is the output crop.
+
+## Use
+
+- **Start Menu ▸ CamStich Camera** — runs the stitcher with a tray icon
+  (tooltip shows fps; right-click ▸ Quit). Or from a terminal:
+  ```
+  python camstich.py run          # console mode
+  python camstich.py run --tray   # tray icon mode
+  ```
+- Select **CamStich Camera** in LightBurn / Windows Camera / browser.
+  Apps that enumerate via DirectShow see it as *"CamStich Camera (Windows Virtual Camera)"*.
+- When the stitcher is not running the camera shows a grey **"waiting for camstich"**
+  card — start CamStich and the picture goes live within a second.
+
+## Commands
+
+| Command | What |
+|---|---|
+| `python camstich.py calibrate` | solve the left/right homography (do at stock height; redo when the camera moves) |
+| `python camstich.py run [--tray]` | live stitch → virtual camera |
+| `python camstich.py snapshot` | save left/right/stitched stills for debugging |
+| `dist\vcamctl.exe install\|uninstall\|host` | manage the virtual camera (install/uninstall need elevation) |
+| `powershell -File install.ps1 -Uninstall` | remove camera + shortcuts |
+
+## Configuration
+
+`config.json` (created with defaults on first run):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `camera_index` | auto | OpenCV index of the stereo camera (auto-probed for 3840×1080) |
+| `blend_width_px` | 120 | feather width across the seam |
+| `output_width` | 1920 | output width (height follows the crop aspect) |
+| `output_fps` | 15 | virtual camera frame rate |
+| `output` | `native` | `native` = CamStich Camera, `obs` = OBS Virtual Camera fallback |
+
+The stitcher writes `C:\ProgramData\CamStich\vcam.json` (output geometry) for the
+driver. If the output size changes (recalibration), apps must reopen the camera.
+
+## Troubleshooting
+
+- **Grey "waiting for camstich" card** — the stitcher isn't running. Start it.
+- **`no camera delivering 3840x1080 found`** — the 3D USB Camera is unplugged or
+  another app has it open (only one consumer at a time).
+- **Ghosting at the seam** — object is off the calibrated plane. Recalibrate at the
+  work height.
+- **Driver diagnostics** — `C:\ProgramData\CamStich\vcam.log` (stream starts/stops,
+  negotiated format, whether producer frames are seen). Truncate freely.
+- **Rebuilding the driver** (needs VS2022 Build Tools + Windows SDK ≥ 22621):
+  ```
+  nuget restore vcam\VCamSample.sln
+  msbuild vcam\VCamSample.sln /p:Configuration=Release /p:Platform=x64 ^
+      /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0.22621.0
+  ```
+  Hard-won driver lessons (keep if you touch `vcam/`): samples must be sleep-paced
+  to the advertised fps, and NV12 must be the primary media type — otherwise
+  LightBurn shows a grey screen while other apps work fine.
+
+## Layout
+
+```
+camstich.py        stitcher CLI + tray icon + shared-memory publisher
+config.json        settings          calibration.json  solved homography (generated)
+install.ps1/.bat   installer         dist/             prebuilt driver + vcamctl
+vcam/              driver sources (adapted from smourier/VCamSample, MIT)
+vision.md          design spec
+```

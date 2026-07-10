@@ -1,0 +1,3 @@
+opencv-python>=4.10
+numpy>=2.0
+pyvirtualcam>=0.13
