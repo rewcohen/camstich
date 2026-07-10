@@ -82,7 +82,7 @@ def _try_open(index, backend, cfg):
     return None
 
 
-def open_capture(cfg):
+def open_capture(cfg, fatal=True):
     """Open the stereo camera. Auto-detects by probing for the side-by-side mode."""
     if cfg["camera_index"] is not None:
         indices = [cfg["camera_index"]]
@@ -98,8 +98,10 @@ def open_capture(cfg):
                     save_config(cfg)
                     print(f"Detected stereo camera at index {i} (saved to config)")
                 return cap
-    die(f"no camera delivering {cfg['capture_width']}x{cfg['capture_height']} found. "
-        "Is the 3D USB Camera plugged in and not in use by another program?")
+    if fatal:
+        die(f"no camera delivering {cfg['capture_width']}x{cfg['capture_height']} found. "
+            "Is the 3D USB Camera plugged in and not in use by another program?")
+    return None
 
 
 def grab_frame(cap, flush=5):
@@ -446,6 +448,7 @@ def write_vcam_json(width, height, fps):
 
 
 def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
+    """Returns 'quit' (user stop) or 'lost' (camera vanished, tray mode retries)."""
     vcam = NativeVCam(out_w, out_h)
     fps = cfg["output_fps"]
     print(f"Streaming {out_w}x{out_h}@{fps} to 'CamStich Camera'. Ctrl+C to stop.", flush=True)
@@ -459,7 +462,10 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
                 break
             ok, frame = cap.read()
             if not ok:
-                die("camera stopped delivering frames")
+                if tray is None:
+                    die("camera stopped delivering frames")
+                print("Camera lost, will retry.", flush=True)
+                return "lost"
             if not vcam.try_open():
                 if not waiting_told:
                     print("Waiting for a consumer to open 'CamStich Camera' "
@@ -492,6 +498,7 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
     finally:
         vcam.close()
         cap.release()
+    return "quit"
 
 
 # ---------------------------------------------------------------- run
@@ -511,6 +518,20 @@ def cmd_run(cfg, tray_enabled=False):
 
     tray = TrayIcon("CamStich — starting...") if tray_enabled else None
     try:
+        if tray is not None and cfg.get("output", "native") == "native":
+            # launcher mode: survive an unplugged/busy camera, keep retrying
+            while not tray.quit_requested:
+                cap = open_capture(cfg, fatal=False)
+                if cap is None:
+                    tray.set_tooltip("CamStich — stereo camera not found, retrying...")
+                    print("Stereo camera not found, retrying in 5 s.", flush=True)
+                    time.sleep(5)
+                    continue
+                if run_native(cfg, cap, stitcher, out_w, out_h, tray) == "quit":
+                    break
+                tray.set_tooltip("CamStich — camera lost, retrying...")
+            return
+
         cap = open_capture(cfg)
         if cfg.get("output", "native") == "native":
             run_native(cfg, cap, stitcher, out_w, out_h, tray)
