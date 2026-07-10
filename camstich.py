@@ -33,6 +33,7 @@ DEFAULT_CONFIG = {
     "output_width": 1920,       # output height derived from crop aspect
     "output_fps": 15,
     "output": "native",         # "native" = CamStich Camera (MF), "obs" = OBS Virtual Camera
+    "letterbox": True,          # fixed 16:9 output with bars; resolution survives recalibration
 }
 
 # shared-memory protocol with CamStichVCam.dll (see vision.md §5.1)
@@ -208,28 +209,27 @@ def largest_covered_rect(mask):
     return [x0, y0, x1, y1]
 
 
-def cmd_calibrate(cfg):
-    cap = open_capture(cfg)
-    print("Letting auto-exposure settle...")
-    frame = grab_frame(cap, flush=45)
-    cap.release()
-    left, right = split_eyes(frame)
+class CalibrationError(Exception):
+    pass
 
+
+def solve_calibration(left, right):
+    """ORB + RANSAC homography from one stereo pair. Returns calib dict."""
     gray_l = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
     gray_r = cv2.cvtColor(right, cv2.COLOR_BGR2GRAY)
     orb = cv2.ORB_create(nfeatures=4000)
     kp_l, des_l = orb.detectAndCompute(gray_l, None)
     kp_r, des_r = orb.detectAndCompute(gray_r, None)
     if des_l is None or des_r is None or len(kp_l) < MIN_INLIERS or len(kp_r) < MIN_INLIERS:
-        die("too few features. Place textured material (e.g. a grid cutting mat) "
-            "on the bed, ensure good lighting, and retry.")
+        raise CalibrationError("too few features. Place textured material (e.g. a grid "
+                               "cutting mat) on the bed, ensure good lighting, and retry.")
 
     matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
     pairs = matcher.knnMatch(des_r, des_l, k=2)
     good = [m for m, n in (p for p in pairs if len(p) == 2) if m.distance < 0.75 * n.distance]
     print(f"Features: {len(kp_l)} left / {len(kp_r)} right, {len(good)} good matches")
     if len(good) < MIN_INLIERS:
-        die("too few matches between eyes. Add texture to the scene and retry.")
+        raise CalibrationError("too few matches between eyes. Add texture and retry.")
 
     src = np.float32([kp_r[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
     dst = np.float32([kp_l[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
@@ -237,7 +237,7 @@ def cmd_calibrate(cfg):
     inliers = int(inlier_mask.sum()) if inlier_mask is not None else 0
     print(f"RANSAC inliers: {inliers}")
     if H is None or inliers < MIN_INLIERS:
-        die("homography unreliable. Add texture / improve lighting and retry.")
+        raise CalibrationError("homography unreliable. Add texture / improve lighting.")
 
     # canvas: union of left rect and H-warped right corners, shifted positive
     h, w = left.shape[:2]
@@ -259,7 +259,7 @@ def cmd_calibrate(cfg):
     coverage = cv2.erode(coverage, np.ones((5, 5), np.uint8), iterations=2)
     crop = largest_covered_rect(coverage)
 
-    calib = {
+    return {
         "homography": H.tolist(),
         "translation": [int(tx), int(ty)],
         "canvas_size": [int(canvas_w), int(canvas_h)],
@@ -267,8 +267,23 @@ def cmd_calibrate(cfg):
         "crop": crop,
         "inliers": inliers,
     }
+
+
+def cmd_calibrate(cfg):
+    cap = open_capture(cfg)
+    print("Letting auto-exposure settle...")
+    frame = grab_frame(cap, flush=45)
+    cap.release()
+    left, right = split_eyes(frame)
+
+    try:
+        calib = solve_calibration(left, right)
+    except CalibrationError as e:
+        die(str(e))
     CALIB_PATH.write_text(json.dumps(calib, indent=2))
     print(f"Saved {CALIB_PATH}")
+    canvas_w, canvas_h = calib["canvas_size"]
+    crop = calib["crop"]
 
     stitcher = Stitcher(calib, cfg["blend_width_px"])
     preview = stitcher.stitch(left, right).copy()
@@ -293,12 +308,14 @@ class TrayIcon:
 
     WM_TRAY = 0x8000 + 25  # WM_APP + 25
     ID_QUIT = 1025
+    ID_RECAL = 1026
 
     def __init__(self, tooltip="CamStich"):
         import ctypes
         import threading
         self._ct = ctypes
         self.quit_requested = False
+        self.recalibrate_requested = False
         self._tooltip = tooltip
         self._hwnd = None
         self._ready = threading.Event()
@@ -351,6 +368,7 @@ class TrayIcon:
         def wndproc(hwnd, msg, wparam, lparam):
             if msg == self.WM_TRAY and lparam in (0x0205, 0x0202):  # WM_RBUTTONUP/WM_LBUTTONUP
                 menu = u32.CreatePopupMenu()
+                u32.AppendMenuW(menu, 0, self.ID_RECAL, "Recalibrate now")
                 u32.AppendMenuW(menu, 0, self.ID_QUIT, "Quit CamStich")
                 pt = wt.POINT()
                 u32.GetCursorPos(ctypes.byref(pt))
@@ -360,6 +378,8 @@ class TrayIcon:
                 u32.DestroyMenu(menu)
                 if cmd == self.ID_QUIT:
                     self.quit_requested = True
+                elif cmd == self.ID_RECAL:
+                    self.recalibrate_requested = True
                 return 0
             if msg == 2:  # WM_DESTROY
                 u32.PostQuitMessage(0)
@@ -544,6 +564,20 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
             if frame is None:  # first frame not in yet
                 time.sleep(0.05)
                 continue
+            if tray is not None and tray.recalibrate_requested:
+                tray.recalibrate_requested = False
+                tray.set_tooltip("CamStich — recalibrating...")
+                l, r = split_eyes(frame)
+                try:
+                    calib = solve_calibration(l, r)
+                    new_stitcher = Stitcher(calib, cfg["blend_width_px"])  # may die() on no overlap
+                    CALIB_PATH.write_text(json.dumps(calib, indent=2))
+                    stitcher = new_stitcher
+                    print(f"Recalibrated: {calib['inliers']} inliers", flush=True)
+                    tray.set_tooltip("CamStich — recalibrated ok")
+                except (CalibrationError, SystemExit) as e:
+                    print(f"Recalibration failed: {e}", flush=True)
+                    tray.set_tooltip("CamStich — recalibration failed (add texture, retry)")
             if not vcam.try_open():
                 if not waiting_told:
                     print("Waiting for a consumer to open 'CamStich Camera' "
@@ -556,7 +590,7 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
                 waiting_told = False
             left, right = split_eyes(frame)
             pano = stitcher.stitch(left, right)
-            out = cv2.resize(pano, (out_w, out_h), interpolation=cv2.INTER_AREA)
+            out = fit_output(pano, out_w, out_h, cfg.get("letterbox", True))
             vcam.send(cv2.cvtColor(out, cv2.COLOR_BGR2BGRA))
             frames += 1
             next_t += 1.0 / fps
@@ -586,10 +620,28 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
 # ---------------------------------------------------------------- run
 
 def output_size(cfg, crop):
+    if cfg.get("letterbox", True):
+        # fixed 16:9 frame: recalibrating never changes the camera resolution,
+        # so connected apps (LightBurn) keep working without reopening
+        out_w = cfg["output_width"] // 2 * 2
+        return out_w, round(out_w * 9 / 16) // 2 * 2
     crop_w, crop_h = crop[2] - crop[0], crop[3] - crop[1]
     out_w = min(cfg["output_width"], crop_w)
     out_h = round(crop_h * out_w / crop_w)
     return out_w // 2 * 2, out_h // 2 * 2  # even dims for consumers' sake
+
+
+def fit_output(pano, out_w, out_h, letterbox):
+    if not letterbox:
+        return cv2.resize(pano, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    ph, pw = pano.shape[:2]
+    scale = min(out_w / pw, out_h / ph)
+    w, h = max(2, int(pw * scale) // 2 * 2), max(2, int(ph * scale) // 2 * 2)
+    resized = cv2.resize(pano, (w, h), interpolation=cv2.INTER_AREA)
+    canvas = np.zeros((out_h, out_w, 3), np.uint8)
+    x, y = (out_w - w) // 2, (out_h - h) // 2
+    canvas[y:y + h, x:x + w] = resized
+    return canvas
 
 
 def cmd_run(cfg, tray_enabled=False):
