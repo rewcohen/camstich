@@ -11,11 +11,17 @@ See vision.md for the full design.
 import argparse
 import json
 import mmap
+import os
 import struct
 import sys
 import threading
 import time
 from pathlib import Path
+
+# MSMF hardware (D3D11) MJPEG decode wedges on this camera: 12 s opens and
+# cap.read() blocks forever at 3840x1080. CPU decode is fast (30 fps) and
+# reliable. Must be set before cv2 is imported.
+os.environ.setdefault("OPENCV_VIDEOIO_MSMF_ENABLE_HW_TRANSFORMS", "0")
 
 import cv2
 import numpy as np
@@ -68,20 +74,43 @@ def save_config(cfg):
 
 # ---------------------------------------------------------------- capture
 
+PROBE_TIMEOUT_S = 10.0
+
+
 def _try_open(index, backend, cfg):
-    cap = cv2.VideoCapture(index, backend)
-    if not cap.isOpened():
+    # probe on a worker thread: a wedged device can block cap.read() (or even
+    # VideoCapture()) forever, which would silently hang the tray app
+    result = {"abandoned": False}
+
+    def probe():
+        cap = cv2.VideoCapture(index, backend)
+        if not cap.isOpened():
+            return
+        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg["capture_width"])
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg["capture_height"])
+        cap.set(cv2.CAP_PROP_FPS, cfg["capture_fps"])
+        ok, frame = cap.read()
+        good = ok and frame is not None and frame.shape[1] == cfg["capture_width"] \
+            and frame.shape[0] == cfg["capture_height"]
+        if good and not result["abandoned"]:
+            result["cap"] = cap
+        else:
+            cap.release()
+
+    t = threading.Thread(target=probe, daemon=True)
+    t.start()
+    t.join(PROBE_TIMEOUT_S)
+    if t.is_alive():
+        # leave the thread to leak — releasing under a blocked read can crash
+        result["abandoned"] = True
+        t.join(0.1)  # probe may have finished storing cap just as we timed out
+        if "cap" in result:
+            result["cap"].release()  # safe: only stored after read returned
+        print(f"Camera probe at index {index} hung >{PROBE_TIMEOUT_S:.0f}s, skipping",
+              flush=True)
         return None
-    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, cfg["capture_width"])
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg["capture_height"])
-    cap.set(cv2.CAP_PROP_FPS, cfg["capture_fps"])
-    ok, frame = cap.read()
-    if ok and frame is not None and frame.shape[1] == cfg["capture_width"] \
-            and frame.shape[0] == cfg["capture_height"]:
-        return cap
-    cap.release()
-    return None
+    return result.get("cap")
 
 
 def open_capture(cfg, fatal=True):
