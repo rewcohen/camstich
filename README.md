@@ -27,7 +27,9 @@ See [vision.md](vision.md) for the full design and build history.
 ## Use
 
 - **Start Menu ▸ CamStich Camera** — runs the stitcher with a tray icon
-  (tooltip shows fps; right-click ▸ Quit). Or from a terminal:
+  (tooltip shows fps; right-click ▸ **Recalibrate now** / Quit). Recalibrate with
+  textured material on the bed; output resolution never changes (16:9 letterbox),
+  so apps stay connected. Or from a terminal:
   ```
   python camstich.py run          # console mode
   python camstich.py run --tray   # tray icon mode
@@ -58,6 +60,7 @@ See [vision.md](vision.md) for the full design and build history.
 | `output_width` | 1920 | output width (height follows the crop aspect) |
 | `output_fps` | 15 | virtual camera frame rate |
 | `output` | `native` | `native` = CamStich Camera, `obs` = OBS Virtual Camera fallback |
+| `letterbox` | `true` | fixed 16:9 output with bars; `false` = tight crop (resolution changes on recalibration) |
 
 The stitcher writes `C:\ProgramData\CamStich\vcam.json` (output geometry) for the
 driver. If the output size changes (recalibration), apps must reopen the camera.
