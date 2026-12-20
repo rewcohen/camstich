@@ -2,20 +2,26 @@
 #
 #   install.bat              install everything (one UAC prompt for the virtual camera)
 #   install.bat -Startup     ...and start CamStich automatically at login
-#   install.bat -Check       verify an existing install, change nothing
+#   install.bat -Upgrade     download the latest version (git pull), then upgrade
+#                            packages, driver and shortcuts; restarts CamStich if it ran
+#   install.bat -Check       verify an existing install, report available updates
 #   install.bat -Uninstall   remove the virtual camera and shortcuts
 #   install.bat -Python C:\path\to\python.exe    use a specific Python
 #
-# Safe to re-run: every step is idempotent, and a re-install replaces the driver
-# even while the Windows camera service has it loaded.
+# Safe to re-run: every step is idempotent. Running it over an existing install IS
+# the upgrade path: whatever is out of date gets replaced (the driver even while the
+# Windows camera service has it loaded) and a running CamStich is restarted.
 param(
     [switch]$Startup,
     [switch]$Uninstall,
     [switch]$Check,
+    [switch]$Upgrade,
     [string]$Python,
     # internal: the elevated half of the script (do not use directly)
     [ValidateSet("", "install", "uninstall")][string]$ElevatedStep = "",
-    [string]$LogFile
+    [string]$LogFile,
+    # internal: set by -Upgrade when it stopped a running CamStich
+    [switch]$RestartStitcher
 )
 
 Set-StrictMode -Version 2
@@ -212,11 +218,73 @@ function Get-ShortcutProblem($path) {
     return $null
 }
 
+# ------------------------------------------------------------------ source updates
+
+function Invoke-Git([string[]]$gitArgs, [switch]$Quiet) {
+    $git = Get-Command git.exe -ErrorAction SilentlyContinue
+    if (-not $git) { return @{ Code = -1; Output = @("git is not installed") } }
+    $oldPrompt, $oldGcm = $env:GIT_TERMINAL_PROMPT, $env:GCM_INTERACTIVE
+    if ($Quiet) {   # background checks must never pop a credential prompt
+        $env:GIT_TERMINAL_PROMPT = "0"
+        $env:GCM_INTERACTIVE = "never"
+    }
+    try {
+        return Invoke-Native $git.Source (@("-C", $repo) + $gitArgs)
+    } finally {
+        $env:GIT_TERMINAL_PROMPT, $env:GCM_INTERACTIVE = $oldPrompt, $oldGcm
+    }
+}
+
+function Test-GitClone {
+    return (Test-Path (Join-Path $repo ".git")) -and [bool](Get-Command git.exe -ErrorAction SilentlyContinue)
+}
+
+function Get-SourceVersion {
+    $r = Invoke-Git @("log", "-1", "--format=%h (%cd)", "--date=short") -Quiet
+    if ($r.Code -eq 0 -and $r.Output.Count -gt 0) { return $r.Output[-1].Trim() }
+    return "unknown version"
+}
+
+function Get-HeadCommit {
+    $r = Invoke-Git @("rev-parse", "HEAD") -Quiet
+    if ($r.Code -eq 0 -and $r.Output.Count -gt 0) { return $r.Output[-1].Trim() }
+    return $null
+}
+
+# Returns @{ State = nogit | unreachable | current | behind; Behind = n }
+function Get-UpdateState {
+    if (-not (Test-GitClone)) { return @{ State = "nogit"; Behind = 0 } }
+    $r = Invoke-Git @("fetch", "--quiet") -Quiet
+    if ($r.Code -ne 0) { return @{ State = "unreachable"; Behind = 0 } }
+    $r = Invoke-Git @("rev-list", "--count", 'HEAD..@{u}') -Quiet
+    if ($r.Code -ne 0 -or $r.Output.Count -eq 0) { return @{ State = "unreachable"; Behind = 0 } }
+    $n = [int]$r.Output[-1].Trim()
+    if ($n -gt 0) { return @{ State = "behind"; Behind = $n } }
+    return @{ State = "current"; Behind = 0 }
+}
+
 # ------------------------------------------------------------------ driver state
 
 function Get-RunningStitchers {
     @(Get-CimInstance Win32_Process -Filter "Name like 'python%'" -ErrorAction SilentlyContinue |
       Where-Object { $_.CommandLine -and $_.CommandLine -match 'camstich\.py"?\s+run' })
+}
+
+# Stops every running stitcher; returns how many were stopped.
+function Stop-Stitchers {
+    $procs = @(Get-RunningStitchers)
+    foreach ($p in $procs) {
+        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop }
+        catch { Write-Note "could not stop CamStich process $($p.ProcessId)" }
+    }
+    if ($procs.Count -gt 0) { Start-Sleep -Milliseconds 500 }
+    return $procs.Count
+}
+
+function Start-Stitcher($py) {
+    $exe = $py.Pythonw
+    if (-not $exe) { $exe = $py.Exe }
+    Start-Process -FilePath $exe -ArgumentList "`"$repo\camstich.py`" run --tray" -WorkingDirectory $repo
 }
 
 # Returns a list of problems; empty = the virtual camera is installed correctly.
@@ -298,6 +366,13 @@ if ($Check) {
     }
     if (Test-Path (Join-Path $repo "calibration.json")) { Write-Ok "calibration.json present" }
     else { Write-Note "not calibrated yet (the tray app calibrates on first start)" }
+    $u = Get-UpdateState
+    switch ($u.State) {
+        "current"     { Write-Ok "latest version, $(Get-SourceVersion)" }
+        "behind"      { Write-Note "$($u.Behind) update(s) available for $(Get-SourceVersion): run install.bat -Upgrade" }
+        "unreachable" { Write-Note "could not check for updates (offline, or sign-in needed); installed: $(Get-SourceVersion)" }
+        default       { Write-Note "not a git clone: update by downloading a new copy over this folder, then run install.bat" }
+    }
     $n = @(Get-RunningStitchers).Count
     if ($n -gt 0) { Write-Ok "stitcher is running" } else { Write-Note "stitcher is not running (Start Menu > CamStich Camera)" }
     Write-Host ""
@@ -313,11 +388,8 @@ if ($Check) {
 
 if ($Uninstall) {
     Write-Step "1/3 Stopping CamStich..."
-    $procs = @(Get-RunningStitchers)
-    foreach ($p in $procs) {
-        try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop } catch { Write-Note "could not stop process $($p.ProcessId)" }
-    }
-    Write-Ok "$($procs.Count) running instance(s) stopped"
+    $stopped = Stop-Stitchers
+    Write-Ok "$stopped running instance(s) stopped"
 
     Write-Step "2/3 Removing the virtual camera (approve the administrator prompt)..."
     if ((Test-Path $installedDll) -or (Test-Path $clsidKey) -or (Test-Path $dataDir)) {
@@ -340,6 +412,53 @@ if ($Uninstall) {
     Write-Host "Uninstalled." -ForegroundColor Green
     Write-Host "Left in place: this folder (config.json, calibration.json, camstich.log) and the Python packages."
     exit 0
+}
+
+# ================================================================== -Upgrade
+# Brings the source up to date, then hands over to the (possibly new) installer
+# for the normal install steps, which upgrade whatever is out of date.
+
+if ($Upgrade) {
+    Write-Step "Updating CamStich in $repo"
+    if (-not (Test-Path (Join-Path $repo ".git"))) {
+        Stop-Install "This folder is not a git clone, so it cannot download updates itself. Download the new version over this folder, then run install.bat - that upgrades the existing install."
+    }
+    if (-not (Get-Command git.exe -ErrorAction SilentlyContinue)) {
+        Stop-Install "git is not installed. Install Git for Windows (https://git-scm.com), or download the new version over this folder and run install.bat."
+    }
+    $r = Invoke-Git @("status", "--porcelain", "--untracked-files=no")
+    $dirty = @($r.Output | Where-Object { $_.Trim() })
+    if ($r.Code -ne 0) { Stop-Install "git status failed: $($r.Output -join ' ')" }
+    if ($dirty.Count -gt 0) {
+        $dirty | Select-Object -First 10 | ForEach-Object { Write-Host "    | $_" -ForegroundColor DarkGray }
+        Stop-Install "Files in this folder were edited locally (listed above). Commit or undo those edits first so the update cannot overwrite them. Your settings (config.json, calibration.json) are never touched."
+    }
+    $before = Get-HeadCommit
+    $beforeText = Get-SourceVersion
+    $r = Invoke-Git @("pull", "--ff-only")
+    if ($r.Code -ne 0) {
+        $r.Output | Select-Object -Last 10 | ForEach-Object { Write-Host "    | $_" -ForegroundColor DarkGray }
+        Stop-Install "Could not download the update (see above). Check the internet connection and your GitHub sign-in, then try again. Nothing was changed."
+    }
+    $after = Get-HeadCommit
+    $changed = ($before -ne $after)
+    if ($changed) {
+        Write-Ok "updated $beforeText -> $(Get-SourceVersion)"
+        $r = Invoke-Git @("log", "--format=%s", "$before..$after") -Quiet
+        $r.Output | Select-Object -First 10 | ForEach-Object { Write-Host "    + $_" -ForegroundColor DarkGray }
+    } else {
+        Write-Ok "already the latest version, $beforeText"
+    }
+
+    $forward = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+    if ($Startup) { $forward += "-Startup" }
+    if ($Python)  { $forward += @("-Python", $Python) }
+    if ($changed -and (Stop-Stitchers) -gt 0) {
+        Write-Ok "stopped the running CamStich (it is restarted at the end)"
+        $forward += "-RestartStitcher"
+    }
+    & powershell.exe @forward
+    exit $LASTEXITCODE
 }
 
 # ================================================================== install
@@ -388,6 +507,13 @@ $before = @(Get-DriverProblems)
 if ($before.Count -eq 0) {
     Write-Ok "already installed and up to date (no administrator prompt needed)"
 } else {
+    if (Test-Path $installedDll) {
+        Write-Host "    Upgrading the installed driver."
+        if ((Stop-Stitchers) -gt 0) {
+            Write-Ok "stopped the running CamStich (it is restarted at the end)"
+            $RestartStitcher = $true
+        }
+    }
     Write-Host "    Approve the administrator prompt. The driver is self-built and unsigned, so"
     Write-Host "    SmartScreen/Defender may warn - that is expected."
     $code = Invoke-Elevated "install"
@@ -416,7 +542,11 @@ Write-Host "  1. Put textured material on the laser bed (a grid cutting mat work
 Write-Host "  2. Start Menu > CamStich Camera. It calibrates itself on first start;"
 Write-Host "     the tray icon tooltip shows the state. Right-click > Recalibrate now to redo."
 Write-Host "  3. Select 'CamStich Camera' in LightBurn or any other app."
-if (@(Get-RunningStitchers).Count -gt 0) {
+if ($RestartStitcher) {
+    Start-Stitcher $py
+    Write-Host ""
+    Write-Host "CamStich was running before the upgrade and has been restarted." -ForegroundColor Green
+} elseif (@(Get-RunningStitchers).Count -gt 0) {
     Write-Host "  (CamStich is already running; quit it from the tray and start it again to pick up changes.)"
 }
 exit 0

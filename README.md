@@ -26,7 +26,8 @@ Needs **Windows 11** (64-bit) — the native virtual camera API does not exist o
      | Command | What |
      |---|---|
      | `install.bat -Startup` | also start CamStich at login |
-     | `install.bat -Check` | verify the install, change nothing |
+     | `install.bat -Upgrade` | download the latest version and upgrade everything (see [Upgrade](#upgrade)) |
+     | `install.bat -Check` | verify the install and report available updates; changes nothing |
      | `install.bat -Python C:\path\python.exe` | use a specific Python (default: first working 3.10+ on PATH) |
      | `install.bat -Uninstall` | stop CamStich, remove camera + shortcuts |
 3. Calibrate once (put something textured on the bed — a grid cutting mat works):
@@ -37,6 +38,24 @@ Needs **Windows 11** (64-bit) — the native virtual camera API does not exist o
    box is the output crop. Close it with the title-bar ✕.
    (Skipping this is fine: the tray app calibrates from the live view on first
    start, and tells you in its tooltip if the scene needs more texture.)
+
+## Upgrade
+
+```
+install.bat -Upgrade
+```
+
+1. Downloads the latest version (`git pull`; needs a git clone and Git for Windows).
+2. Upgrades Python packages, the virtual camera driver (UAC prompt only if the driver
+   changed) and the shortcuts.
+3. If CamStich was running, stops it first and starts it again at the end.
+
+Your settings (`config.json`, `calibration.json`) are kept. It refuses to run if you
+edited tracked files in this folder, so an update never overwrites your changes.
+`install.bat -Check` tells you whether updates are available.
+
+No git? Download the new version over this folder and run plain `install.bat` — it
+detects the existing install and upgrades it the same way.
 
 ## Use
 
@@ -68,7 +87,8 @@ Needs **Windows 11** (64-bit) — the native virtual camera API does not exist o
 | `python camstich.py snapshot` | save left/right/stitched stills for debugging |
 | `python camstich.py preview` | reopen the last calibration result window |
 | `dist\vcamctl.exe install\|uninstall\|host` | manage the virtual camera (install/uninstall need elevation) |
-| `install.bat -Check` | health check: Python, packages, driver, shortcuts |
+| `install.bat -Upgrade` | pull the latest version, upgrade packages/driver/shortcuts, restart CamStich |
+| `install.bat -Check` | health check: Python, packages, driver, shortcuts, available updates |
 | `install.bat -Uninstall` | remove camera + shortcuts (keeps this folder and its settings) |
 
 ## Configuration
