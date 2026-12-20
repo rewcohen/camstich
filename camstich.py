@@ -4,6 +4,7 @@ Subcommands:
     calibrate   Solve the left/right homography from a textured scene on the laser bed.
     run         Live loop: capture, stitch, publish to the "CamStich Camera" virtual camera.
     snapshot    Save left / right / stitched stills for debugging.
+    preview     Show the last calibration result (opens automatically after calibrating).
 
 See vision.md for the full design.
 """
@@ -458,17 +459,65 @@ def cmd_calibrate(cfg):
         die(str(e))
     write_json_atomic(CALIB_PATH, calib)
     print(f"Saved {CALIB_PATH}")
-    canvas_w, canvas_h = calib["canvas_size"]
-    crop = calib["crop"]
-
-    preview = stitcher.stitch(left, right).copy()
-    full = np.zeros((canvas_h, canvas_w, 3), np.uint8)
-    x0, y0, x1, y1 = crop
-    full[y0:y1, x0:x1] = preview
-    cv2.rectangle(full, (x0, y0), (x1 - 1, y1 - 1), (0, 255, 0), 3)
-    cv2.imwrite(str(BASE / "calib_preview.jpg"), full)
-    print(f"Preview (crop box in green): {BASE / 'calib_preview.jpg'}")
+    save_calib_preview(stitcher, calib, left, right)
+    print(f"Preview (crop box in green): {PREVIEW_PATH}")
+    x0, y0, x1, y1 = calib["crop"]
     print(f"Stitched output size: {x1 - x0}x{y1 - y0}")
+    open_preview_window()
+
+
+PREVIEW_PATH = BASE / "calib_preview.jpg"
+PREVIEW_TITLE = "CamStich calibration"
+
+
+def save_calib_preview(stitcher, calib, left, right):
+    """Write calib_preview.jpg: full stitched canvas with the output crop in green."""
+    canvas_w, canvas_h = calib["canvas_size"]
+    x0, y0, x1, y1 = calib["crop"]
+    full = np.zeros((canvas_h, canvas_w, 3), np.uint8)
+    full[y0:y1, x0:x1] = stitcher.stitch(left, right)
+    cv2.rectangle(full, (x0, y0), (x1 - 1, y1 - 1), (0, 255, 0), 3)
+    cv2.imwrite(str(PREVIEW_PATH), full)
+
+
+def open_preview_window():
+    """Show calib_preview.jpg in a separate process so streaming never blocks."""
+    import subprocess
+    try:
+        subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "preview"],
+                         cwd=str(BASE), creationflags=subprocess.CREATE_NO_WINDOW)
+    except Exception as e:
+        print(f"Could not open preview window: {e}", flush=True)
+
+
+def cmd_preview(cfg):
+    """Plain window with the calibration result; only the title-bar X closes it."""
+    img = cv2.imread(str(PREVIEW_PATH))
+    if img is None:
+        die(f"no preview found at {PREVIEW_PATH}")
+    u32 = ctypes.windll.user32
+    max_w = int(u32.GetSystemMetrics(0) * 0.8)
+    max_h = int(u32.GetSystemMetrics(1) * 0.8)
+    scale = min(max_w / img.shape[1], max_h / img.shape[0], 1.0)
+    if scale < 1.0:
+        img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+
+    cv2.namedWindow(PREVIEW_TITLE, cv2.WINDOW_AUTOSIZE | cv2.WINDOW_GUI_NORMAL)
+    cv2.imshow(PREVIEW_TITLE, img)
+    cv2.waitKey(1)
+    hwnd = u32.FindWindowW(None, PREVIEW_TITLE)
+    if hwnd:
+        GWL_STYLE, WS_MINIMIZEBOX, WS_MAXIMIZEBOX = -16, 0x00020000, 0x00010000
+        style = u32.GetWindowLongW(hwnd, GWL_STYLE)
+        u32.SetWindowLongW(hwnd, GWL_STYLE, style & ~(WS_MINIMIZEBOX | WS_MAXIMIZEBOX))
+        # recentre and bring to front (SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED)
+        x = (u32.GetSystemMetrics(0) - img.shape[1]) // 2
+        y = (u32.GetSystemMetrics(1) - img.shape[0]) // 2
+        u32.SetWindowPos(hwnd, 0, max(x, 0), max(y - 20, 0), 0, 0, 0x0001 | 0x0004 | 0x0020)
+        u32.SetForegroundWindow(hwnd)
+    while cv2.getWindowProperty(PREVIEW_TITLE, cv2.WND_PROP_VISIBLE) >= 1:
+        cv2.waitKey(100)
+    cv2.destroyAllWindows()
 
 
 # ---------------------------------------------------------------- tray icon
@@ -735,6 +784,11 @@ def recalibrate(frame, cfg):
     calib = solve_calibration(left, right)
     stitcher = make_stitcher(calib, cfg)
     write_json_atomic(CALIB_PATH, calib)
+    try:
+        save_calib_preview(stitcher, calib, left, right)
+        open_preview_window()
+    except Exception as e:  # never let the preview break streaming
+        print(f"Preview failed: {e}", flush=True)
     return stitcher, calib
 
 
@@ -1000,15 +1054,17 @@ def main():
     runp = sub.add_parser("run", help="stitch live and publish to the virtual camera")
     runp.add_argument("--tray", action="store_true", help="show a notification-area icon while running")
     sub.add_parser("snapshot", help="save left/right/stitched stills for debugging")
+    sub.add_parser("preview", help="show the last calibration result")
     args = ap.parse_args()
-    if sys.stdout is None or getattr(args, "tray", False):
+    if args.cmd != "preview" and (sys.stdout is None or getattr(args, "tray", False)):
         setup_log()  # pythonw has no console; tray mode always keeps a log
     try:
         cfg = load_config()
         if args.cmd == "run":
             cmd_run(cfg, tray_enabled=args.tray)
         else:
-            {"calibrate": cmd_calibrate, "snapshot": cmd_snapshot}[args.cmd](cfg)
+            {"calibrate": cmd_calibrate, "snapshot": cmd_snapshot,
+             "preview": cmd_preview}[args.cmd](cfg)
     except KeyboardInterrupt:
         print("\nStopped.")
     except Exception:
