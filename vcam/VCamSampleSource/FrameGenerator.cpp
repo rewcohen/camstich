@@ -22,10 +22,12 @@ bool FrameGenerator::EnsureSection()
 	const auto& cfg = GetVCamConfig();
 	const SIZE_T size = sizeof(CamStichShmHeader) + 2ull * cfg.width * 4 * cfg.height;
 
-	// SYSTEM, Administrators, INTERACTIVE: full access
+	// SYSTEM, Administrators, INTERACTIVE, LocalService: full access.
+	// LocalService (our own Frame Server account) must be listed: camstich.py keeps
+	// the section alive between consumers, and reopening it is an access check.
 	PSECURITY_DESCRIPTOR sd = nullptr;
 	SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, FALSE };
-	if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)", SDDL_REVISION_1, &sd, nullptr))
+	if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)(A;;GA;;;LS)", SDDL_REVISION_1, &sd, nullptr))
 	{
 		sa.lpSecurityDescriptor = sd;
 	}

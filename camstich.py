@@ -665,6 +665,49 @@ class TrayIcon:
 
 # ---------------------------------------------------------------- native vcam output
 
+# Section DACL with LocalService added. The DLL creates the section from inside
+# the Frame Server (LocalService) but its DACL omits LocalService. Because we
+# keep a handle, the section outlives the consumer; when an app reopens the
+# camera, the DLL's open of the existing section is denied and the camera is
+# stuck on "waiting for camstich". INTERACTIVE holds WRITE_DAC, so fix it here.
+SECTION_ALL_ACCESS = 0xF001F
+VCAM_SHM_SDDL = "D:" + "".join(f"(A;;0x{SECTION_ALL_ACCESS:x};;;{sid})"
+                               for sid in ("SY", "BA", "IU", "LS"))
+
+
+def grant_frameserver_access():
+    """Let the Frame Server (LocalService) reopen the shared section. Best effort."""
+    from ctypes import wintypes as wt
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32.OpenFileMappingW.restype = wt.HANDLE
+    k32.OpenFileMappingW.argtypes = [wt.DWORD, wt.BOOL, wt.LPCWSTR]
+    adv.SetSecurityInfo.argtypes = [wt.HANDLE, ctypes.c_int, wt.DWORD, ctypes.c_void_p,
+                                    ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    READ_CONTROL, WRITE_DAC = 0x00020000, 0x00040000
+    SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION = 6, 4
+    h = k32.OpenFileMappingW(READ_CONTROL | WRITE_DAC, False, VCAM_SHM_NAME)
+    if not h:
+        print(f"Could not open section to fix access (error {ctypes.get_last_error()})", flush=True)
+        return
+    sd = ctypes.c_void_p()
+    try:
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                VCAM_SHM_SDDL, 1, ctypes.byref(sd), None):
+            return
+        present, defaulted, dacl = wt.BOOL(), wt.BOOL(), ctypes.c_void_p()
+        adv.GetSecurityDescriptorDacl(sd, ctypes.byref(present), ctypes.byref(dacl),
+                                      ctypes.byref(defaulted))
+        rc = adv.SetSecurityInfo(h, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION,
+                                 None, None, dacl, None)
+        if rc:
+            print(f"Could not grant Frame Server access to the section (error {rc})", flush=True)
+    finally:
+        if sd:
+            k32.LocalFree(sd)
+        k32.CloseHandle(h)
+
+
 class NativeVCam:
     """Publishes BGRA frames into the shared-memory section read by CamStichVCam.dll.
 
@@ -690,6 +733,7 @@ class NativeVCam:
             mm = mmap.mmap(-1, self.total, tagname=VCAM_SHM_NAME)
         except (OSError, PermissionError):
             return False
+        grant_frameserver_access()
         self.attach(mm)
         return True
 
