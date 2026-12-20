@@ -17,3 +17,9 @@ vcam/*/ARM64/
 *.ipdb
 *.iobj
 tray.log
+
+# local settings (created with defaults on first run; camera_index is auto-saved)
+config.json
+camstich.log
+*.tmp
+.pytest_cache/
