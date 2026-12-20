@@ -33,7 +33,8 @@ Needs **Windows 11** (64-bit) — the native virtual camera API does not exist o
    ```
    python camstich.py calibrate
    ```
-   Check `calib_preview.jpg`; the green box is the output crop.
+   A window pops up with the result (also saved as `calib_preview.jpg`); the green
+   box is the output crop. Close it with the title-bar ✕.
    (Skipping this is fine: the tray app calibrates from the live view on first
    start, and tells you in its tooltip if the scene needs more texture.)
 
@@ -41,12 +42,18 @@ Needs **Windows 11** (64-bit) — the native virtual camera API does not exist o
 
 - **Start Menu ▸ CamStich Camera** — runs the stitcher with a tray icon
   (tooltip shows fps; right-click ▸ **Recalibrate now** / Quit). Recalibrate with
-  textured material on the bed; output resolution never changes (16:9 letterbox),
-  so apps stay connected. Or from a terminal:
+  textured material on the bed; the result pops up in its own window while the
+  camera keeps streaming. Output resolution never changes (16:9 letterbox), so
+  apps stay connected. Or from a terminal:
   ```
   python camstich.py run          # console mode
   python camstich.py run --tray   # tray icon mode
   ```
+- **LightBurn's own camera calibration** (lens + alignment wizard, run against
+  "CamStich Camera" after CamStich itself is calibrated) needs its AprilTags
+  pattern. Copies are in [lightburn/](lightburn/) — `CalibrationTags.pdf` to print,
+  `CalibrationTags.lbrn2` to open in LightBurn — because the in-app help link is broken.
+  Source: [LightBurn camera calibration docs](https://docs.lightburnsoftware.com/2.2/Reference/Cameras/Calibration/).
 - Select **CamStich Camera** in LightBurn / Windows Camera / browser.
   Apps that enumerate via DirectShow see it as *"CamStich Camera (Windows Virtual Camera)"*.
 - When the stitcher is not running the camera shows a grey **"waiting for camstich"**
@@ -59,6 +66,7 @@ Needs **Windows 11** (64-bit) — the native virtual camera API does not exist o
 | `python camstich.py calibrate` | solve the left/right homography (do at stock height; redo when the camera moves) |
 | `python camstich.py run [--tray]` | live stitch → virtual camera |
 | `python camstich.py snapshot` | save left/right/stitched stills for debugging |
+| `python camstich.py preview` | reopen the last calibration result window |
 | `dist\vcamctl.exe install\|uninstall\|host` | manage the virtual camera (install/uninstall need elevation) |
 | `install.bat -Check` | health check: Python, packages, driver, shortcuts |
 | `install.bat -Uninstall` | remove camera + shortcuts (keeps this folder and its settings) |
@@ -93,6 +101,8 @@ editing `output_width`), apps must reopen the camera. Restart CamStich after edi
 - **Start Menu shortcut dead after moving this folder or changing Python** — the
   camera itself survives, but the shortcut points at the old path. Re-run `install.bat`.
 - **Grey "waiting for camstich" card** — the stitcher isn't running. Start it.
+  (An older version also got stuck on this card when an app reopened the camera;
+  fixed — update and restart CamStich.)
 - **Tray app does nothing / vanished** — read `camstich.log` next to `camstich.py`
   (tray mode logs everything there, including crashes). Only one instance can run;
   a second launch exits immediately.
@@ -122,6 +132,7 @@ config.json        settings          calibration.json  solved homography (genera
 install.ps1/.bat   installer         dist/             prebuilt driver + vcamctl
 vcam/              driver sources (adapted from smourier/VCamSample, MIT)
 vision.md          design spec       tests/            camera-free tests
+lightburn/         LightBurn's AprilTags calibration pattern (pdf + lbrn2)
 ```
 
 Tests need no camera: `python -m pytest tests -q`.
