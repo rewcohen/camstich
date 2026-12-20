@@ -2,13 +2,14 @@
 
 Subcommands:
     calibrate   Solve the left/right homography from a textured scene on the laser bed.
-    run         Live loop: capture, stitch, publish to "OBS Virtual Camera".
+    run         Live loop: capture, stitch, publish to the "CamStich Camera" virtual camera.
     snapshot    Save left / right / stitched stills for debugging.
 
 See vision.md for the full design.
 """
 
 import argparse
+import ctypes
 import json
 import mmap
 import os
@@ -16,6 +17,7 @@ import struct
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 # MSMF hardware (D3D11) MJPEG decode wedges on this camera: 12 s opens and
@@ -40,7 +42,9 @@ DEFAULT_CONFIG = {
     "output_fps": 15,
     "output": "native",         # "native" = CamStich Camera (MF), "obs" = OBS Virtual Camera
     "letterbox": True,          # fixed 16:9 output with bars; resolution survives recalibration
+    "gain_match": True,         # equalise brightness between the two eyes at the seam
 }
+LOG_PATH = BASE / "camstich.log"
 
 # shared-memory protocol with CamStichVCam.dll (see vision.md §5.1)
 VCAM_SHM_NAME = "Global\\CamStichVCamFrame"
@@ -59,17 +63,85 @@ def die(msg):
 
 # ---------------------------------------------------------------- config
 
+def write_json_atomic(path, obj):
+    """Write via a temp file so a crash mid-write never leaves a truncated file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2))
+    os.replace(tmp, path)
+
+
 def load_config():
     if not CONFIG_PATH.exists():
-        CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2))
+        write_json_atomic(CONFIG_PATH, DEFAULT_CONFIG)
         print(f"Created default config: {CONFIG_PATH}")
     cfg = dict(DEFAULT_CONFIG)
-    cfg.update(json.loads(CONFIG_PATH.read_text()))
+    try:
+        cfg.update(json.loads(CONFIG_PATH.read_text()))
+    except (ValueError, TypeError) as e:
+        die(f"{CONFIG_PATH} is not valid JSON ({e}). Fix or delete it.")
     return cfg
 
 
 def save_config(cfg):
-    CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+    write_json_atomic(CONFIG_PATH, cfg)
+
+
+# ---------------------------------------------------------------- logging / instance
+
+class _StampedLog:
+    """File-like: timestamps each line, optionally echoes to a real console."""
+
+    def __init__(self, fh, echo=None):
+        self._fh, self._echo, self._bol = fh, echo, True
+
+    def write(self, text):
+        if self._echo is not None:
+            self._echo.write(text)
+        for part in text.splitlines(True):
+            if self._bol:
+                self._fh.write(time.strftime("%Y-%m-%d %H:%M:%S  "))
+            self._fh.write(part)
+            self._bol = part.endswith("\n")
+        return len(text)
+
+    def flush(self):
+        self._fh.flush()
+        if self._echo is not None:
+            self._echo.flush()
+
+
+def setup_log(max_bytes=200_000):
+    """Tray mode runs under pythonw, where stdout/stderr are None and every
+    message (and crash traceback) would vanish. Send them to camstich.log."""
+    try:
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > max_bytes:
+            LOG_PATH.write_bytes(LOG_PATH.read_bytes()[-max_bytes // 2:])
+        fh = open(LOG_PATH, "a", buffering=1, encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    sys.stdout = _StampedLog(fh, sys.stdout)
+    sys.stderr = _StampedLog(fh, sys.stderr)
+    print(f"--- CamStich started (pid {os.getpid()}) ---")
+
+
+_instance_mutex = None
+
+
+def acquire_single_instance(name="Local\\CamStichRun"):
+    """False if another `run` already holds the camera + shared memory."""
+    global _instance_mutex
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
+    handle = k32.CreateMutexW(None, False, name)
+    if not handle:
+        return True  # cannot tell; don't block startup
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        k32.CloseHandle(handle)
+        return False
+    _instance_mutex = handle  # held until process exit
+    return True
 
 
 # ---------------------------------------------------------------- capture
@@ -154,57 +226,129 @@ def split_eyes(frame):
 
 # ---------------------------------------------------------------- stitcher
 
-class Stitcher:
-    """Applies the calibrated homography and a precomputed feather blend."""
+class CalibrationError(Exception):
+    pass
 
-    def __init__(self, calib, blend_width):
-        self.eye_w, self.eye_h = calib["eye_size"]
-        self.canvas_w, self.canvas_h = calib["canvas_size"]
-        self.tx, self.ty = calib["translation"]
-        self.crop = calib["crop"]  # x0, y0, x1, y1
+
+class Stitcher:
+    """Applies the calibrated homography and a precomputed feather blend.
+
+    Everything is precomputed in crop coordinates, so the per-frame warp and
+    blend only touch pixels that end up in the output.
+    """
+
+    GAIN_EVERY = 15            # stitched frames between brightness measurements
+    GAIN_LIMITS = (0.7, 1.4)   # clamp on the left/right brightness ratio
+    GAIN_EMA = 0.25
+    GAIN_STEP = 8              # subsampling for the measurement
+
+    def __init__(self, calib, blend_width, gain_match=False):
+        eye_w, eye_h = calib["eye_size"]
+        canvas_w, canvas_h = calib["canvas_size"]
+        tx, ty = calib["translation"]
+        self.crop = [int(v) for v in calib["crop"]]  # x0, y0, x1, y1 on the canvas
+        x0, y0, x1, y1 = self.crop
+        self.out_w, self.out_h = x1 - x0, y1 - y0
+        if self.out_w < 2 or self.out_h < 2:
+            raise CalibrationError("calibration crop is empty — recalibrate")
         # combined transform: translation @ homography
-        T = np.array([[1, 0, self.tx], [0, 1, self.ty], [0, 0, 1]], dtype=np.float64)
-        self.M = T @ np.array(calib["homography"], dtype=np.float64)
+        T = np.array([[1, 0, tx], [0, 1, ty], [0, 0, 1]], dtype=np.float64)
+        M_full = T @ np.array(calib["homography"], dtype=np.float64)
 
         # coverage masks on the canvas
-        left_mask = np.zeros((self.canvas_h, self.canvas_w), np.uint8)
-        left_mask[self.ty:self.ty + self.eye_h, self.tx:self.tx + self.eye_w] = 1
-        ones = np.full((self.eye_h, self.eye_w), 1, np.uint8)
-        right_mask = cv2.warpPerspective(ones, self.M, (self.canvas_w, self.canvas_h))
+        left_mask = np.zeros((canvas_h, canvas_w), np.uint8)
+        left_mask[ty:ty + eye_h, tx:tx + eye_w] = 1
+        ones = np.full((eye_h, eye_w), 1, np.uint8)
+        right_mask = cv2.warpPerspective(ones, M_full, (canvas_w, canvas_h))
         overlap = (left_mask > 0) & (right_mask > 0)
         if not overlap.any():
-            die("calibration has no overlap region — recalibrate")
+            raise CalibrationError("calibration has no overlap region — recalibrate")
 
         # horizontal feather ramp across the overlap, oriented so each eye
         # dominates on its own exclusive side
         xs = np.nonzero(overlap.any(axis=0))[0]
         cx = 0.5 * (xs[0] + xs[-1])
         bw = max(2.0, min(float(blend_width), float(xs[-1] - xs[0])))
-        col = np.arange(self.canvas_w, dtype=np.float32)
+        col = np.arange(canvas_w, dtype=np.float32)
         ramp = np.clip(0.5 - (col - cx) / bw, 0.0, 1.0)  # 1 on the left of seam
         left_cols = np.nonzero((left_mask > 0) & ~(right_mask > 0))[1]
         if left_cols.size and left_cols.mean() > cx:
             ramp = 1.0 - ramp  # left eye actually lands on the right side
-        wl = np.broadcast_to(ramp, (self.canvas_h, self.canvas_w)).copy()
+        wl = np.broadcast_to(ramp, (canvas_h, canvas_w)).copy()
         wl[right_mask == 0] = 1.0
         wl[left_mask == 0] = 0.0
-        self.wl = wl.astype(np.float32)
-        self.wr = (1.0 - self.wl)
-        self.wr[right_mask == 0] = 0.0
+        wl = wl.astype(np.float32)
+        wr = 1.0 - wl
+        wr[right_mask == 0] = 0.0
+
+        # reduce everything to the crop window
+        win = np.s_[y0:y1, x0:x1]
+        self.wl = np.ascontiguousarray(wl[win])
+        self.wr = np.ascontiguousarray(wr[win])
+        shift = np.array([[1, 0, -x0], [0, 1, -y0], [0, 0, 1]], dtype=np.float64)
+        self.M = shift @ M_full
+        # where the (unwarped) left eye lands inside the crop
+        lx0, lx1 = max(tx, x0), min(tx + eye_w, x1)
+        ly0, ly1 = max(ty, y0), min(ty + eye_h, y1)
+        if lx1 <= lx0 or ly1 <= ly0:
+            raise CalibrationError("calibration crop misses the left eye — recalibrate")
+        self._dst = np.s_[ly0 - y0:ly1 - y0, lx0 - x0:lx1 - x0]
+        self._src = np.s_[ly0 - ty:ly1 - ty, lx0 - tx:lx1 - tx]
+        self._canvas_l = np.zeros((self.out_h, self.out_w, 3), np.uint8)
+
+        # exposure matching: the two sensors auto-expose independently
+        s = self.GAIN_STEP
+        self._ov = np.ascontiguousarray(overlap[win][::s, ::s])
+        self.gain_match = bool(gain_match) and bool(self._ov.any())
+        self.gain_l = self.gain_r = 1.0
+        self._ratio = None
+        self._n = 0
+
+    def _measure_gain(self, canvas_l, canvas_r):
+        s = self.GAIN_STEP
+        # undo the gains already applied so we always measure the raw sensors
+        ml = float(canvas_l[::s, ::s][self._ov].mean()) / self.gain_l
+        mr = float(canvas_r[::s, ::s][self._ov].mean()) / self.gain_r
+        if ml < 8 or mr < 8:
+            return  # too dark to say anything
+        lo, hi = self.GAIN_LIMITS
+        ratio = min(max(ml / mr, lo), hi)
+        self._ratio = ratio if self._ratio is None else \
+            self._ratio + self.GAIN_EMA * (ratio - self._ratio)
+        g = self._ratio ** 0.5  # split the correction between the eyes
+        if abs(g - 1.0) < 0.01:
+            g = 1.0
+        self.gain_r, self.gain_l = g, 1.0 / g
 
     def stitch(self, left, right):
-        canvas_r = cv2.warpPerspective(right, self.M, (self.canvas_w, self.canvas_h))
-        canvas_l = np.zeros_like(canvas_r)
-        canvas_l[self.ty:self.ty + self.eye_h, self.tx:self.tx + self.eye_w] = left
-        out = cv2.blendLinear(canvas_l, canvas_r, self.wl, self.wr)
-        x0, y0, x1, y1 = self.crop
-        return out[y0:y1, x0:x1]
+        src_l = left[self._src]
+        if self.gain_l != 1.0:
+            src_l = cv2.convertScaleAbs(src_l, alpha=self.gain_l)
+            right = cv2.convertScaleAbs(right, alpha=self.gain_r)
+        canvas_r = cv2.warpPerspective(right, self.M, (self.out_w, self.out_h))
+        canvas_l = self._canvas_l
+        canvas_l[self._dst] = src_l
+        if self.gain_match:
+            if self._n % self.GAIN_EVERY == 0:
+                self._measure_gain(canvas_l, canvas_r)
+            self._n += 1
+        return cv2.blendLinear(canvas_l, canvas_r, self.wl, self.wr)
+
+
+def make_stitcher(calib, cfg):
+    try:
+        return Stitcher(calib, cfg["blend_width_px"], cfg.get("gain_match", True))
+    except (KeyError, ValueError, TypeError) as e:
+        raise CalibrationError(f"calibration.json is damaged ({e!r}) — recalibrate")
 
 
 def load_calibration():
     if not CALIB_PATH.exists():
-        die("no calibration.json — run:  python camstich.py calibrate")
-    return json.loads(CALIB_PATH.read_text())
+        raise CalibrationError("no calibration.json — run:  python camstich.py calibrate")
+    try:
+        return json.loads(CALIB_PATH.read_text())
+    except ValueError as e:
+        raise CalibrationError(f"calibration.json is damaged ({e}) — recalibrate")
 
 
 # ---------------------------------------------------------------- calibrate
@@ -238,10 +382,6 @@ def largest_covered_rect(mask):
     return [x0, y0, x1, y1]
 
 
-class CalibrationError(Exception):
-    pass
-
-
 def solve_calibration(left, right):
     """ORB + RANSAC homography from one stereo pair. Returns calib dict."""
     gray_l = cv2.cvtColor(left, cv2.COLOR_BGR2GRAY)
@@ -268,8 +408,14 @@ def solve_calibration(left, right):
     if H is None or inliers < MIN_INLIERS:
         raise CalibrationError("homography unreliable. Add texture / improve lighting.")
 
-    # canvas: union of left rect and H-warped right corners, shifted positive
     h, w = left.shape[:2]
+    return calib_from_homography(H, w, h, inliers)
+
+
+def calib_from_homography(H, w, h, inliers=0):
+    """Canvas geometry + output crop for a right->left homography."""
+    H = np.asarray(H, dtype=np.float64)
+    # canvas: union of left rect and H-warped right corners, shifted positive
     corners = np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
     warped = cv2.perspectiveTransform(corners, H).reshape(-1, 2)
     all_pts = np.vstack([warped, [[0, 0], [w, 0], [w, h], [0, h]]])
@@ -307,14 +453,14 @@ def cmd_calibrate(cfg):
 
     try:
         calib = solve_calibration(left, right)
+        stitcher = make_stitcher(calib, cfg)
     except CalibrationError as e:
         die(str(e))
-    CALIB_PATH.write_text(json.dumps(calib, indent=2))
+    write_json_atomic(CALIB_PATH, calib)
     print(f"Saved {CALIB_PATH}")
     canvas_w, canvas_h = calib["canvas_size"]
     crop = calib["crop"]
 
-    stitcher = Stitcher(calib, cfg["blend_width_px"])
     preview = stitcher.stitch(left, right).copy()
     full = np.zeros((canvas_h, canvas_w, 3), np.uint8)
     x0, y0, x1, y1 = crop
@@ -340,8 +486,6 @@ class TrayIcon:
     ID_RECAL = 1026
 
     def __init__(self, tooltip="CamStich"):
-        import ctypes
-        import threading
         self._ct = ctypes
         self.quit_requested = False
         self.recalibrate_requested = False
@@ -354,7 +498,6 @@ class TrayIcon:
 
     # --- win32 plumbing -------------------------------------------------
     def _pump(self):
-        import ctypes
         from ctypes import wintypes as wt
         u32, s32, k32 = ctypes.windll.user32, ctypes.windll.shell32, ctypes.windll.kernel32
 
@@ -423,7 +566,6 @@ class TrayIcon:
                         ("hIcon", wt.HICON), ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH),
                         ("lpszMenuName", wt.LPCWSTR), ("lpszClassName", wt.LPCWSTR)]
 
-        u32.DefWindowProcW.restype = ctypes.c_longlong
         wc = WNDCLASS()
         wc.lpfnWndProc = self._wndproc_ref
         wc.hInstance = k32.GetModuleHandleW(None)
@@ -449,12 +591,9 @@ class TrayIcon:
         self._nid.hIcon = hicon
         self._nid.szTip = self._tooltip
         ok = s32.Shell_NotifyIconW(0, ctypes.byref(self._nid))  # NIM_ADD
-        try:  # pythonw has no console — leave a breadcrumb for debugging
-            (BASE / "tray.log").write_text(
-                f"NIM_ADD ok={ok} hwnd={self._hwnd} hicon={hicon} "
-                f"gle={k32.GetLastError()}\n")
-        except OSError:
-            pass
+        if not ok:
+            print(f"Tray icon could not be added (hwnd={self._hwnd} hicon={hicon} "
+                  f"gle={k32.GetLastError()})", flush=True)
         self._ready.set()
 
         msg = wt.MSG()
@@ -492,31 +631,49 @@ class NativeVCam:
         self.frame_bytes = self.stride * height
         self.total = VCAM_HEADER_SIZE + 2 * self.frame_bytes
         self.mm = None
+        self._bufs = None
         self.seq = 0
 
     def try_open(self):
         if self.mm is not None:
             return True
         try:
-            self.mm = mmap.mmap(-1, self.total, tagname=VCAM_SHM_NAME)
+            mm = mmap.mmap(-1, self.total, tagname=VCAM_SHM_NAME)
         except (OSError, PermissionError):
             return False
-        # header first, then frames; the DLL ignores everything until magic is valid
-        self.seq = struct.unpack_from("<Q", self.mm, 24)[0]  # resume if section survived
-        struct.pack_into("<6I", self.mm, 0, VCAM_MAGIC, 1, self.w, self.h,
-                         self.stride, VCAM_FOURCC)
+        self.attach(mm)
         return True
 
-    def send(self, bgra):
-        idx = (self.seq + 1) & 1
-        off = VCAM_HEADER_SIZE + idx * self.frame_bytes
-        self.mm[off:off + self.frame_bytes] = bgra.tobytes()
+    def attach(self, mm):
+        """Adopt an open mapping (split out so tests can use an anonymous one)."""
+        self.mm = mm
+        # numpy views straight onto the two frame buffers: frames are colour-
+        # converted directly into shared memory, no intermediate copies
+        self._bufs = [
+            np.frombuffer(mm, np.uint8, self.frame_bytes,
+                          VCAM_HEADER_SIZE + i * self.frame_bytes).reshape(self.h, self.w, 4)
+            for i in (0, 1)]
+        # header first, then frames; the DLL ignores everything until magic is valid
+        self.seq = struct.unpack_from("<Q", mm, 24)[0]  # resume if section survived
+        struct.pack_into("<6I", mm, 0, VCAM_MAGIC, 1, self.w, self.h,
+                         self.stride, VCAM_FOURCC)
+
+    def send(self, bgr):
+        """Publish one BGR frame (out_h x out_w x 3)."""
+        buf = self._bufs[(self.seq + 1) & 1]
+        res = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA, dst=buf)
+        if res is not buf and not np.shares_memory(res, buf):
+            buf[...] = res  # OpenCV declined to write in place
         self.seq += 1
         struct.pack_into("<QQ", self.mm, 24, self.seq, time.time_ns() // 100)
 
     def close(self):
         if self.mm is not None:
-            self.mm.close()
+            self._bufs = None  # views must go first or mmap.close() raises BufferError
+            try:
+                self.mm.close()
+            except BufferError:
+                pass  # a stray view is still alive; the mapping dies with the process
             self.mm = None
 
 
@@ -569,15 +726,37 @@ class CaptureThread:
         _abandoned_captures.append(self)
 
 
-def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
-    """Returns 'quit' (user stop) or 'lost' (camera vanished, tray mode retries)."""
+AUTO_CALIB_SETTLE_S = 3.0  # let auto-exposure settle before a first-run calibration
+
+
+def recalibrate(frame, cfg):
+    """Solve on a live frame. Saves calibration.json only if the result is usable."""
+    left, right = split_eyes(frame)
+    calib = solve_calibration(left, right)
+    stitcher = make_stitcher(calib, cfg)
+    write_json_atomic(CALIB_PATH, calib)
+    return stitcher, calib
+
+
+def run_native(cfg, cap, state, fit, out_w, out_h, tray=None):
+    """Returns 'quit' (user stop) or 'lost' (camera vanished, tray mode retries).
+
+    state["stitcher"] may be None (tray mode, never calibrated) and is replaced
+    in place on recalibration so it survives a camera reconnect.
+    """
     vcam = NativeVCam(out_w, out_h)
     fps = cfg["output_fps"]
     print(f"Streaming {out_w}x{out_h}@{fps} to 'CamStich Camera'. Ctrl+C to stop.", flush=True)
     source = CaptureThread(cap)
     waiting_told = False
+    first_frame_t = None
     frames, t0 = 0, time.time()
     next_t = time.monotonic()
+
+    def tip(text):
+        if tray is not None:
+            tray.set_tooltip(text)
+
     try:
         while True:
             if tray is not None and tray.quit_requested:
@@ -593,34 +772,50 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
             if frame is None:  # first frame not in yet
                 time.sleep(0.05)
                 continue
-            if tray is not None and tray.recalibrate_requested:
-                tray.recalibrate_requested = False
-                tray.set_tooltip("CamStich — recalibrating...")
-                l, r = split_eyes(frame)
+            if first_frame_t is None:
+                first_frame_t = time.monotonic()
+
+            want_recal = tray is not None and tray.recalibrate_requested
+            if (state["stitcher"] is None and not state["auto_tried"]
+                    and time.monotonic() - first_frame_t > AUTO_CALIB_SETTLE_S):
+                state["auto_tried"] = True
+                want_recal = True
+                print("Not calibrated yet — trying on the current view.", flush=True)
+            if want_recal:
+                if tray is not None:
+                    tray.recalibrate_requested = False
+                tip("CamStich — recalibrating...")
                 try:
-                    calib = solve_calibration(l, r)
-                    new_stitcher = Stitcher(calib, cfg["blend_width_px"])  # may die() on no overlap
-                    CALIB_PATH.write_text(json.dumps(calib, indent=2))
-                    stitcher = new_stitcher
+                    state["stitcher"], calib = recalibrate(source.frame, cfg)
                     print(f"Recalibrated: {calib['inliers']} inliers", flush=True)
-                    tray.set_tooltip("CamStich — recalibrated ok")
-                except (CalibrationError, SystemExit) as e:
+                    tip("CamStich — recalibrated ok")
+                except CalibrationError as e:
                     print(f"Recalibration failed: {e}", flush=True)
-                    tray.set_tooltip("CamStich — recalibration failed (add texture, retry)")
+                    if state["stitcher"] is None:
+                        tip("CamStich — not calibrated: put textured material on the bed, "
+                            "then Recalibrate now")
+                    else:
+                        tip("CamStich — recalibration failed (add texture, retry)")
+            stitcher = state["stitcher"]
+            if stitcher is None:
+                time.sleep(0.1)
+                continue
+
             if not vcam.try_open():
                 if not waiting_told:
                     print("Waiting for a consumer to open 'CamStich Camera' "
                           "(LightBurn, Windows Camera, ffmpeg...) — retrying.", flush=True)
+                    tip("CamStich — idle (no app is using the camera)")
                     waiting_told = True
                 time.sleep(0.5)
                 continue
             if waiting_told:
                 print("Consumer connected.", flush=True)
                 waiting_told = False
+                frames, t0 = 0, time.time()
+                next_t = time.monotonic()
             left, right = split_eyes(frame)
-            pano = stitcher.stitch(left, right)
-            out = fit_output(pano, out_w, out_h, cfg.get("letterbox", True))
-            vcam.send(cv2.cvtColor(out, cv2.COLOR_BGR2BGRA))
+            vcam.send(fit(stitcher.stitch(left, right)))
             frames += 1
             next_t += 1.0 / fps
             delay = next_t - time.monotonic()
@@ -631,8 +826,7 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
             if time.time() - t0 >= 5:
                 rate = frames / (time.time() - t0)
                 print(f"{rate:.1f} fps", flush=True)
-                if tray is not None:
-                    tray.set_tooltip(f"CamStich — streaming {out_w}x{out_h} @ {rate:.0f} fps")
+                tip(f"CamStich — streaming {out_w}x{out_h} @ {rate:.0f} fps")
                 frames, t0 = 0, time.time()
     except KeyboardInterrupt:
         print("\nStopped.")
@@ -649,7 +843,7 @@ def run_native(cfg, cap, stitcher, out_w, out_h, tray=None):
 # ---------------------------------------------------------------- run
 
 def output_size(cfg, crop):
-    if cfg.get("letterbox", True):
+    if cfg.get("letterbox", True) or crop is None:
         # fixed 16:9 frame: recalibrating never changes the camera resolution,
         # so connected apps (LightBurn) keep working without reopening
         out_w = cfg["output_width"] // 2 * 2
@@ -660,50 +854,91 @@ def output_size(cfg, crop):
     return out_w // 2 * 2, out_h // 2 * 2  # even dims for consumers' sake
 
 
+class OutputFitter:
+    """Scales panoramas to the fixed output size, letterboxed or stretched.
+    Keeps its bar canvas between frames; rebuilt if the panorama size changes."""
+
+    def __init__(self, out_w, out_h, letterbox):
+        self.out_w, self.out_h, self.letterbox = out_w, out_h, letterbox
+        self._shape = None
+
+    def __call__(self, pano):
+        if not self.letterbox:
+            return cv2.resize(pano, (self.out_w, self.out_h), interpolation=cv2.INTER_AREA)
+        ph, pw = pano.shape[:2]
+        if (ph, pw) != self._shape:
+            scale = min(self.out_w / pw, self.out_h / ph)
+            self._w = min(self.out_w, max(2, int(pw * scale) // 2 * 2))
+            self._h = min(self.out_h, max(2, int(ph * scale) // 2 * 2))
+            self._x, self._y = (self.out_w - self._w) // 2, (self.out_h - self._h) // 2
+            self._canvas = np.zeros((self.out_h, self.out_w, 3), np.uint8)
+            self._shape = (ph, pw)
+        w, h = self._w, self._h
+        resized = cv2.resize(pano, (w, h), interpolation=cv2.INTER_AREA)
+        if (w, h) == (self.out_w, self.out_h):
+            return resized
+        self._canvas[self._y:self._y + h, self._x:self._x + w] = resized
+        return self._canvas
+
+
 def fit_output(pano, out_w, out_h, letterbox):
-    if not letterbox:
-        return cv2.resize(pano, (out_w, out_h), interpolation=cv2.INTER_AREA)
-    ph, pw = pano.shape[:2]
-    scale = min(out_w / pw, out_h / ph)
-    w, h = max(2, int(pw * scale) // 2 * 2), max(2, int(ph * scale) // 2 * 2)
-    resized = cv2.resize(pano, (w, h), interpolation=cv2.INTER_AREA)
-    canvas = np.zeros((out_h, out_w, 3), np.uint8)
-    x, y = (out_w - w) // 2, (out_h - h) // 2
-    canvas[y:y + h, x:x + w] = resized
-    return canvas
+    return OutputFitter(out_w, out_h, letterbox)(pano)
 
 
 def cmd_run(cfg, tray_enabled=False):
-    calib = load_calibration()
-    stitcher = Stitcher(calib, cfg["blend_width_px"])
-    out_w, out_h = output_size(cfg, calib["crop"])
-    write_vcam_json(out_w, out_h, cfg["output_fps"])
+    if not acquire_single_instance():
+        die("CamStich is already running (look for its icon in the notification area).")
+    native = cfg.get("output", "native") == "native"
+    launcher = tray_enabled and native  # survives missing camera / missing calibration
+
+    state = {"stitcher": None, "auto_tried": False}
+    try:
+        state["stitcher"] = make_stitcher(load_calibration(), cfg)
+    except CalibrationError as e:
+        if not launcher:
+            die(str(e))
+        if CALIB_PATH.exists():
+            print(e, flush=True)
+        print("No usable calibration yet — will calibrate from the live view once "
+              "the camera is up.", flush=True)
+    crop = state["stitcher"].crop if state["stitcher"] is not None else None
+    out_w, out_h = output_size(cfg, crop)
+    fit = OutputFitter(out_w, out_h, cfg.get("letterbox", True) or crop is None)
+    if native:
+        write_vcam_json(out_w, out_h, cfg["output_fps"])
 
     tray = TrayIcon("CamStich — starting...") if tray_enabled else None
     try:
-        if tray is not None and cfg.get("output", "native") == "native":
+        if launcher:
             # launcher mode: survive an unplugged/busy camera, keep retrying
             while not tray.quit_requested:
                 cap = open_capture(cfg, fatal=False)
                 if cap is None:
                     tray.set_tooltip("CamStich — stereo camera not found, retrying...")
                     print("Stereo camera not found, retrying in 5 s.", flush=True)
-                    time.sleep(5)
+                    for _ in range(50):  # stay responsive to Quit
+                        if tray.quit_requested:
+                            break
+                        time.sleep(0.1)
                     continue
-                if run_native(cfg, cap, stitcher, out_w, out_h, tray) == "quit":
+                if run_native(cfg, cap, state, fit, out_w, out_h, tray) == "quit":
                     break
                 tray.set_tooltip("CamStich — camera lost, retrying...")
             return
 
         cap = open_capture(cfg)
-        if cfg.get("output", "native") == "native":
-            run_native(cfg, cap, stitcher, out_w, out_h, tray)
+        if native:
+            run_native(cfg, cap, state, fit, out_w, out_h, tray)
             return
     finally:
         if tray is not None:
             tray.stop()
 
-    import pyvirtualcam
+    try:
+        import pyvirtualcam
+    except ImportError:
+        cap.release()
+        die('"output": "obs" needs the optional package:  pip install pyvirtualcam')
     try:
         cam = pyvirtualcam.Camera(width=out_w, height=out_h, fps=cfg["output_fps"],
                                   fmt=pyvirtualcam.PixelFormat.BGR)
@@ -715,6 +950,7 @@ def cmd_run(cfg, tray_enabled=False):
 
     print(f"Streaming {out_w}x{out_h}@{cfg['output_fps']} to '{cam.device}'. Ctrl+C to stop.",
           flush=True)
+    stitcher = state["stitcher"]
     frames, t0 = 0, time.time()
     try:
         with cam:
@@ -723,9 +959,7 @@ def cmd_run(cfg, tray_enabled=False):
                 if not ok:
                     die("camera stopped delivering frames")
                 left, right = split_eyes(frame)
-                pano = stitcher.stitch(left, right)
-                out = cv2.resize(pano, (out_w, out_h), interpolation=cv2.INTER_AREA)
-                cam.send(out)
+                cam.send(fit(stitcher.stitch(left, right)))
                 cam.sleep_until_next_frame()
                 frames += 1
                 if time.time() - t0 >= 5:
@@ -748,7 +982,11 @@ def cmd_snapshot(cfg):
     cv2.imwrite(str(BASE / "snap_right.jpg"), right)
     print(f"Saved snap_left.jpg / snap_right.jpg in {BASE}")
     if CALIB_PATH.exists():
-        stitcher = Stitcher(load_calibration(), cfg["blend_width_px"])
+        try:
+            stitcher = make_stitcher(load_calibration(), cfg)
+        except CalibrationError as e:
+            die(str(e))
+        stitcher.stitch(left, right)  # first pass only measures the exposure gains
         cv2.imwrite(str(BASE / "snap_stitched.jpg"), stitcher.stitch(left, right))
         print("Saved snap_stitched.jpg")
 
@@ -763,11 +1001,19 @@ def main():
     runp.add_argument("--tray", action="store_true", help="show a notification-area icon while running")
     sub.add_parser("snapshot", help="save left/right/stitched stills for debugging")
     args = ap.parse_args()
-    cfg = load_config()
-    if args.cmd == "run":
-        cmd_run(cfg, tray_enabled=args.tray)
-    else:
-        {"calibrate": cmd_calibrate, "snapshot": cmd_snapshot}[args.cmd](cfg)
+    if sys.stdout is None or getattr(args, "tray", False):
+        setup_log()  # pythonw has no console; tray mode always keeps a log
+    try:
+        cfg = load_config()
+        if args.cmd == "run":
+            cmd_run(cfg, tray_enabled=args.tray)
+        else:
+            {"calibrate": cmd_calibrate, "snapshot": cmd_snapshot}[args.cmd](cfg)
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    except Exception:
+        traceback.print_exc()  # lands in camstich.log when there is no console
+        sys.exit(1)
 
 
 if __name__ == "__main__":

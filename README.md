@@ -23,6 +23,8 @@ See [vision.md](vision.md) for the full design and build history.
    python camstich.py calibrate
    ```
    Check `calib_preview.jpg`; the green box is the output crop.
+   (Skipping this is fine: the tray app calibrates from the live view on first
+   start, and tells you in its tooltip if the scene needs more texture.)
 
 ## Use
 
@@ -51,7 +53,7 @@ See [vision.md](vision.md) for the full design and build history.
 
 ## Configuration
 
-`config.json` (created with defaults on first run):
+`config.json` (created with defaults on first run; local to this machine, not in git):
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -59,7 +61,8 @@ See [vision.md](vision.md) for the full design and build history.
 | `blend_width_px` | 120 | feather width across the seam |
 | `output_width` | 1920 | output width (height follows the crop aspect) |
 | `output_fps` | 15 | virtual camera frame rate |
-| `output` | `native` | `native` = CamStich Camera, `obs` = OBS Virtual Camera fallback |
+| `output` | `native` | `native` = CamStich Camera, `obs` = OBS Virtual Camera fallback (needs `pip install pyvirtualcam`) |
+| `gain_match` | `true` | equalise brightness between the two lenses (they auto-expose independently) |
 | `letterbox` | `true` | fixed 16:9 output with bars; `false` = tight crop (resolution changes on recalibration) |
 
 The stitcher writes `C:\ProgramData\CamStich\vcam.json` (output geometry) for the
@@ -68,6 +71,11 @@ driver. If the output size changes (recalibration), apps must reopen the camera.
 ## Troubleshooting
 
 - **Grey "waiting for camstich" card** — the stitcher isn't running. Start it.
+- **Tray app does nothing / vanished** — read `camstich.log` next to `camstich.py`
+  (tray mode logs everything there, including crashes). Only one instance can run;
+  a second launch exits immediately.
+- **Tooltip says "not calibrated"** — put textured material on the bed, then
+  right-click ▸ **Recalibrate now**.
 - **`no camera delivering 3840x1080 found`** — the 3D USB Camera is unplugged or
   another app has it open (only one consumer at a time).
 - **Ghosting at the seam** — object is off the calibrated plane. Recalibrate at the
@@ -91,5 +99,7 @@ camstich.py        stitcher CLI + tray icon + shared-memory publisher
 config.json        settings          calibration.json  solved homography (generated)
 install.ps1/.bat   installer         dist/             prebuilt driver + vcamctl
 vcam/              driver sources (adapted from smourier/VCamSample, MIT)
-vision.md          design spec
+vision.md          design spec       tests/            camera-free tests
 ```
+
+Tests need no camera: `python -m pytest tests -q`.
