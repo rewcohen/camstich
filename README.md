@@ -13,11 +13,22 @@ See [vision.md](vision.md) for the full design and build history.
 
 ## Install
 
+Needs **Windows 11** (64-bit) — the native virtual camera API does not exist on Windows 10.
+
 1. Install [Python 3.10+](https://python.org) (check *Add to PATH*).
 2. Double-click **`install.bat`**. One UAC prompt installs the virtual camera
    (persists across reboots; no background service).
    - The driver DLL is self-built and unsigned — SmartScreen/Defender may warn. Expected.
-   - `powershell -File install.ps1 -Startup` instead, to also start CamStich at login.
+   - Safe to re-run any time: it repairs or updates whatever is out of date and
+     skips the UAC prompt when the driver is already current.
+   - Options, from a terminal in this folder:
+
+     | Command | What |
+     |---|---|
+     | `install.bat -Startup` | also start CamStich at login |
+     | `install.bat -Check` | verify the install, change nothing |
+     | `install.bat -Python C:\path\python.exe` | use a specific Python (default: first working 3.10+ on PATH) |
+     | `install.bat -Uninstall` | stop CamStich, remove camera + shortcuts |
 3. Calibrate once (put something textured on the bed — a grid cutting mat works):
    ```
    python camstich.py calibrate
@@ -49,7 +60,8 @@ See [vision.md](vision.md) for the full design and build history.
 | `python camstich.py run [--tray]` | live stitch → virtual camera |
 | `python camstich.py snapshot` | save left/right/stitched stills for debugging |
 | `dist\vcamctl.exe install\|uninstall\|host` | manage the virtual camera (install/uninstall need elevation) |
-| `powershell -File install.ps1 -Uninstall` | remove camera + shortcuts |
+| `install.bat -Check` | health check: Python, packages, driver, shortcuts |
+| `install.bat -Uninstall` | remove camera + shortcuts (keeps this folder and its settings) |
 
 ## Configuration
 
@@ -66,10 +78,20 @@ See [vision.md](vision.md) for the full design and build history.
 | `letterbox` | `true` | fixed 16:9 output with bars; `false` = tight crop (resolution changes on recalibration) |
 
 The stitcher writes `C:\ProgramData\CamStich\vcam.json` (output geometry) for the
-driver. If the output size changes (recalibration), apps must reopen the camera.
+driver. If the output size changes (only possible with `"letterbox": false`, or after
+editing `output_width`), apps must reopen the camera. Restart CamStich after editing
+`config.json`.
 
 ## Troubleshooting
 
+- **Not sure what is wrong** — run `install.bat -Check`; it names anything missing
+  or out of date. Re-running `install.bat` repairs it.
+- **Install fails at the driver step** — an app is holding a camera open. Close
+  camera apps (LightBurn, Teams, browser tabs) and run `install.bat` again. The
+  driver's own messages are shown in the installer and kept in
+  `%TEMP%\camstich-install.log`.
+- **Start Menu shortcut dead after moving this folder or changing Python** — the
+  camera itself survives, but the shortcut points at the old path. Re-run `install.bat`.
 - **Grey "waiting for camstich" card** — the stitcher isn't running. Start it.
 - **Tray app does nothing / vanished** — read `camstich.log` next to `camstich.py`
   (tray mode logs everything there, including crashes). Only one instance can run;
