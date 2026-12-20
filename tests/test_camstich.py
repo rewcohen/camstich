@@ -235,3 +235,33 @@ def test_native_vcam_protocol():
     assert again.seq == 3
     again._bufs = None
     vcam.close()   # must not raise BufferError
+
+
+# ------------------------------------------------------------ camera presence
+
+def test_usb_presence_lookup():
+    assert cs.usb_device_present("VID_FFFF&PID_FFFE_NO_SUCH_DEVICE") is False
+    assert cs.usb_device_present("vid_") in (True, None)   # any USB device; case-insensitive
+
+
+def test_open_capture_never_probes_while_stereo_camera_unplugged(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("opened a camera although the stereo camera is absent")
+    monkeypatch.setattr(cs, "_try_open", boom)
+    monkeypatch.setattr(cs, "usb_device_present", lambda usb_id: False)
+    cfg = dict(cs.DEFAULT_CONFIG)
+    assert cs.open_capture(cfg, fatal=False) is None
+    with pytest.raises(SystemExit):
+        cs.open_capture(cfg, fatal=True)
+
+
+def test_open_capture_probes_when_present_or_check_disabled(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cs, "_try_open", lambda i, backend, cfg: calls.append(i))
+    monkeypatch.setattr(cs, "usb_device_present", lambda usb_id: True)
+    assert cs.open_capture(dict(cs.DEFAULT_CONFIG), fatal=False) is None
+    assert len(calls) == 10
+    calls.clear()
+    monkeypatch.setattr(cs, "usb_device_present", lambda usb_id: False)
+    cs.open_capture(dict(cs.DEFAULT_CONFIG, camera_usb_id=None), fatal=False)
+    assert len(calls) == 10

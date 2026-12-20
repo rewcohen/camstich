@@ -44,6 +44,9 @@ DEFAULT_CONFIG = {
     "output": "native",         # "native" = CamStich Camera (MF), "obs" = OBS Virtual Camera
     "letterbox": True,          # fixed 16:9 output with bars; resolution survives recalibration
     "gain_match": True,         # equalise brightness between the two eyes at the seam
+    # USB id of the stereo camera. While it is unplugged no camera is opened at
+    # all (probing would switch other webcams on and off). null = always probe.
+    "camera_usb_id": "VID_32E4&PID_0035",
 }
 LOG_PATH = BASE / "camstich.log"
 
@@ -186,8 +189,59 @@ def _try_open(index, backend, cfg):
     return result.get("cap")
 
 
+def usb_device_present(usb_id):
+    """Is a USB device whose instance id contains usb_id plugged in right now?
+
+    Returns True/False, or None if Windows could not be asked (callers then
+    fall back to probing). Pure SetupAPI lookup: opens no device.
+    """
+    from ctypes import wintypes as wt
+
+    class SP_DEVINFO_DATA(ctypes.Structure):
+        _fields_ = [("cbSize", wt.DWORD), ("ClassGuid", ctypes.c_byte * 16),
+                    ("DevInst", wt.DWORD), ("Reserved", ctypes.c_void_p)]
+
+    try:
+        sa = ctypes.WinDLL("setupapi", use_last_error=True)
+        sa.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+        sa.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wt.LPCWSTR, wt.HWND, wt.DWORD]
+        sa.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wt.DWORD,
+                                             ctypes.POINTER(SP_DEVINFO_DATA)]
+        sa.SetupDiGetDeviceInstanceIdW.argtypes = [ctypes.c_void_p,
+                                                   ctypes.POINTER(SP_DEVINFO_DATA),
+                                                   wt.LPWSTR, wt.DWORD, ctypes.c_void_p]
+        sa.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+        # DIGCF_PRESENT | DIGCF_ALLCLASSES, USB enumerator only
+        h = sa.SetupDiGetClassDevsW(None, "USB", None, 0x2 | 0x4)
+        if h is None or h == ctypes.c_void_p(-1).value:
+            return None
+    except (OSError, AttributeError):
+        return None
+    try:
+        want = usb_id.upper()
+        info = SP_DEVINFO_DATA()
+        info.cbSize = ctypes.sizeof(SP_DEVINFO_DATA)
+        buf = ctypes.create_unicode_buffer(512)
+        i = 0
+        while sa.SetupDiEnumDeviceInfo(h, i, ctypes.byref(info)):
+            if sa.SetupDiGetDeviceInstanceIdW(h, ctypes.byref(info), buf, 512, None) \
+                    and want in buf.value.upper():
+                return True
+            i += 1
+        return False
+    finally:
+        sa.SetupDiDestroyDeviceInfoList(h)
+
+
 def open_capture(cfg, fatal=True):
     """Open the stereo camera. Auto-detects by probing for the side-by-side mode."""
+    # Probing means opening every camera in turn, which visibly switches other
+    # webcams on and off. Never do that while the stereo camera is unplugged.
+    usb_id = cfg.get("camera_usb_id")
+    if usb_id and usb_device_present(usb_id) is False:
+        if fatal:
+            die(f"the stereo camera (USB {usb_id}) is not plugged in.")
+        return None
     # try the remembered index first, but always fall back to a full scan —
     # replugging the camera can move it to a different index
     indices = list(range(10))
@@ -1012,13 +1066,18 @@ def cmd_run(cfg, tray_enabled=False):
             while not tray.quit_requested:
                 cap = open_capture(cfg, fatal=False)
                 if cap is None:
-                    tray.set_tooltip("CamStich — stereo camera not found, retrying...")
-                    print("Stereo camera not found, retrying in 5 s.", flush=True)
+                    if not state.get("missing_told"):  # say it once, not every 5 s
+                        tray.set_tooltip("CamStich — waiting for the stereo camera...")
+                        print("Stereo camera not found (unplugged or in use); "
+                              "checking every 5 s.", flush=True)
+                        state["missing_told"] = True
                     for _ in range(50):  # stay responsive to Quit
                         if tray.quit_requested:
                             break
                         time.sleep(0.1)
                     continue
+                if state.pop("missing_told", None):
+                    print("Stereo camera found.", flush=True)
                 if run_native(cfg, cap, state, fit, out_w, out_h, tray) == "quit":
                     break
                 tray.set_tooltip("CamStich — camera lost, retrying...")

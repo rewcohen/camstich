@@ -98,6 +98,7 @@ detects the existing install and upgrades it the same way.
 | Key | Default | Meaning |
 |---|---|---|
 | `camera_index` | auto | OpenCV index of the stereo camera (auto-probed for 3840×1080) |
+| `camera_usb_id` | `VID_32E4&PID_0035` | USB id of the stereo camera. While it is unplugged CamStich opens no camera at all; `null` = always probe (needed for a different camera model — find its id in Device Manager ▸ Details ▸ Hardware Ids) |
 | `blend_width_px` | 120 | feather width across the seam |
 | `output_width` | 1920 | output width (height follows the crop aspect) |
 | `output_fps` | 15 | virtual camera frame rate |
@@ -128,8 +129,13 @@ editing `output_width`), apps must reopen the camera. Restart CamStich after edi
   a second launch exits immediately.
 - **Tooltip says "not calibrated"** — put textured material on the bed, then
   right-click ▸ **Recalibrate now**.
-- **`no camera delivering 3840x1080 found`** — the 3D USB Camera is unplugged or
+- **`the stereo camera ... is not plugged in`** / tooltip "waiting for the stereo
+  camera" — plug it in; the tray app picks it up within 5 s.
+- **`no camera delivering 3840x1080 found`** — the 3D USB Camera is plugged in but
   another app has it open (only one consumer at a time).
+- **Another webcam's light blinks every few seconds** — CamStich is probing cameras
+  to find the stereo one. It only does that while the stereo camera is plugged in
+  but busy, or when `camera_usb_id` is `null`.
 - **Ghosting at the seam** — object is off the calibrated plane. Recalibrate at the
   work height.
 - **Driver diagnostics** — `C:\ProgramData\CamStich\vcam.log` (stream starts/stops,
