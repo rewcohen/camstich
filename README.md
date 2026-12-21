@@ -9,8 +9,6 @@ image, and publishes it as **"CamStich Camera"** — a real Windows Media Founda
 camera device that every app can use, including **LightBurn 2.x** (which only lists
 real cameras and cannot see OBS-style DirectShow virtual cameras).
 
-See [vision.md](vision.md) for the full design and build history.
-
 ## Install
 
 Needs **Windows 11** (64-bit) — the native virtual camera API does not exist on Windows 10.
@@ -68,15 +66,39 @@ detects the existing install and upgrades it the same way.
   python camstich.py run          # console mode
   python camstich.py run --tray   # tray icon mode
   ```
-- **LightBurn's own camera calibration** (lens + alignment wizard, run against
-  "CamStich Camera" after CamStich itself is calibrated) needs its AprilTags
-  pattern. Copies are in [lightburn/](lightburn/) — `CalibrationTags.pdf` to print,
-  `CalibrationTags.lbrn2` to open in LightBurn — because the in-app help link is broken.
-  Source: [LightBurn camera calibration docs](https://docs.lightburnsoftware.com/2.2/Reference/Cameras/Calibration/).
-- Select **CamStich Camera** in LightBurn / Windows Camera / browser.
+- Select **CamStich Camera** in LightBurn / Windows Camera / browser
+  (LightBurn setup: see [Using with LightBurn](#using-with-lightburn)).
   Apps that enumerate via DirectShow see it as *"CamStich Camera (Windows Virtual Camera)"*.
 - When the stitcher is not running the camera shows a grey **"waiting for camstich"**
   card — start CamStich and the picture goes live within a second.
+
+## Using with LightBurn
+
+CamStich was built for LightBurn 2.x, which lists only real camera devices —
+"CamStich Camera" is one, so it shows up like any USB camera.
+
+1. Mount the stereo camera in the laser lid and start CamStich.
+2. Calibrate CamStich itself first, with textured material on the bed at the work
+   height: tray icon ▸ **Recalibrate now** (or `python camstich.py calibrate`).
+   Check that the seam in the preview is clean.
+3. In LightBurn open **Window ▸ Camera Control** and pick **CamStich Camera**.
+   The stitched bed view should appear.
+4. Run LightBurn's own camera calibration (lens, then alignment) against
+   "CamStich Camera". It needs LightBurn's AprilTags pattern; copies are in
+   [lightburn/](lightburn/) — `CalibrationTags.pdf` to print, `CalibrationTags.lbrn2`
+   to open in LightBurn. Details:
+   [LightBurn camera calibration docs](https://docs.lightburnsoftware.com/2.2/Reference/Cameras/Calibration/).
+
+Good to know:
+
+- Start CamStich before (or after) LightBurn — either order works. While CamStich is
+  not running LightBurn shows the grey "waiting for camstich" card.
+- Recalibrating CamStich moves the picture, so redo LightBurn's **alignment**
+  afterwards. The camera resolution stays the same, so LightBurn stays connected.
+- Tall stock sits off the calibrated plane and ghosts at the seam. Recalibrate
+  CamStich at the stock height for accurate placement.
+- Only one program can use the stereo camera itself. Point LightBurn at
+  "CamStich Camera", never at "3D USB Camera".
 
 ## Commands
 
@@ -122,8 +144,6 @@ editing `output_width`), apps must reopen the camera. Restart CamStich after edi
 - **Start Menu shortcut dead after moving this folder or changing Python** — the
   camera itself survives, but the shortcut points at the old path. Re-run `install.bat`.
 - **Grey "waiting for camstich" card** — the stitcher isn't running. Start it.
-  (An older version also got stuck on this card when an app reopened the camera;
-  fixed — update and restart CamStich.)
 - **Tray app does nothing / vanished** — read `camstich.log` next to `camstich.py`
   (tray mode logs everything there, including crashes). Only one instance can run;
   a second launch exits immediately.
@@ -146,9 +166,10 @@ editing `output_width`), apps must reopen the camera. Restart CamStich after edi
   msbuild vcam\VCamSample.sln /p:Configuration=Release /p:Platform=x64 ^
       /p:PlatformToolset=v143 /p:WindowsTargetPlatformVersion=10.0.22621.0
   ```
-  Hard-won driver lessons (keep if you touch `vcam/`): samples must be sleep-paced
-  to the advertised fps, and NV12 must be the primary media type — otherwise
-  LightBurn shows a grey screen while other apps work fine.
+  Copy `vcam\x64\Release\CamStichVCam.dll` and `vcamctl.exe` to `dist\`, then run
+  `install.bat`. If you change the driver: samples must stay sleep-paced to the
+  advertised fps, and NV12 must stay the primary media type — otherwise LightBurn
+  shows a grey screen while other apps work fine.
 
 ## Layout
 
@@ -157,7 +178,7 @@ camstich.py        stitcher CLI + tray icon + shared-memory publisher
 config.json        settings          calibration.json  solved homography (generated)
 install.ps1/.bat   installer         dist/             prebuilt driver + vcamctl
 vcam/              driver sources (adapted from smourier/VCamSample, MIT)
-vision.md          design spec       tests/            camera-free tests
+tests/             camera-free tests
 lightburn/         LightBurn's AprilTags calibration pattern (pdf + lbrn2)
 ```
 

@@ -1,0 +1,12 @@
+<Project>
+  <!-- Keep the build machine's paths out of the binaries: trim __FILE__ to a
+       solution-relative path and store only the PDB file name. -->
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalOptions>/d1trimfile:"$(SolutionDir)\" %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
+    <Link>
+      <AdditionalOptions>/PDBALTPATH:%25_PDB%25 %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+</Project>

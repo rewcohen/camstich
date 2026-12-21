@@ -5,8 +5,6 @@ Subcommands:
     run         Live loop: capture, stitch, publish to the "CamStich Camera" virtual camera.
     snapshot    Save left / right / stitched stills for debugging.
     preview     Show the last calibration result (opens automatically after calibrating).
-
-See vision.md for the full design.
 """
 
 import argparse
@@ -50,7 +48,7 @@ DEFAULT_CONFIG = {
 }
 LOG_PATH = BASE / "camstich.log"
 
-# shared-memory protocol with CamStichVCam.dll (see vision.md §5.1)
+# shared-memory protocol with CamStichVCam.dll (64-byte header + two BGRA buffers)
 VCAM_SHM_NAME = "Global\\CamStichVCamFrame"
 VCAM_JSON = Path(r"C:\ProgramData\CamStich\vcam.json")
 VCAM_MAGIC = 0x43565343                        # 'CSVC'
