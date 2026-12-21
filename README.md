@@ -183,3 +183,9 @@ lightburn/         LightBurn's AprilTags calibration pattern (pdf + lbrn2)
 ```
 
 Tests need no camera: `python -m pytest tests -q`.
+
+## License
+
+MIT — see [LICENSE](LICENSE). The driver in `vcam/` is adapted from
+[smourier/VCamSample](https://github.com/smourier/VCamSample), also MIT
+([vcam/LICENSE](vcam/LICENSE)).
